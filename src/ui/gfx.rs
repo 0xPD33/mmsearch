@@ -7,7 +7,9 @@ use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
     TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Wrap,
 };
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -15,7 +17,7 @@ use winit::window::Window;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 const MAX_TEXTURE: u32 = 2048;
-const MAX_CACHED_TEXTS: usize = 400;
+const MAX_CACHED_TEXTS: usize = 512;
 
 /// One rounded rectangle in physical pixels. Colors are linear RGBA.
 #[repr(C)]
@@ -61,7 +63,66 @@ pub struct Target {
     config: wgpu::SurfaceConfiguration,
 }
 
-type TextKey = (String, u32, u32, bool);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextKey {
+    text: String,
+    size: u32,
+    wrap: u32,
+    mono: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TextKeyRef<'a> {
+    text: &'a str,
+    size: u32,
+    wrap: u32,
+    mono: bool,
+}
+
+/// Allows zero-allocation lookups in `HashMap<TextKey, _>` using a borrowed `&str`.
+trait TextKeyLike {
+    fn key_ref(&self) -> TextKeyRef<'_>;
+}
+
+impl TextKeyLike for TextKey {
+    fn key_ref(&self) -> TextKeyRef<'_> {
+        TextKeyRef {
+            text: &self.text,
+            size: self.size,
+            wrap: self.wrap,
+            mono: self.mono,
+        }
+    }
+}
+
+impl TextKeyLike for TextKeyRef<'_> {
+    fn key_ref(&self) -> TextKeyRef<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn TextKeyLike + 'a> for TextKey {
+    fn borrow(&self) -> &(dyn TextKeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn TextKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_ref() == other.key_ref()
+    }
+}
+impl Eq for dyn TextKeyLike + '_ {}
+impl Hash for dyn TextKeyLike + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_ref().hash(state);
+    }
+}
+
+struct CachedText {
+    buf: Buffer,
+    last_used: u64,
+}
 
 pub struct Gfx {
     instance: wgpu::Instance,
@@ -70,6 +131,9 @@ pub struct Gfx {
     queue: wgpu::Queue,
     screen_buf: wgpu::Buffer,
     screen_bind: wgpu::BindGroup,
+    quad_buf: Option<wgpu::Buffer>,
+    quad_cap: usize,
+    instances: Vec<Quad>,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     rect_pipe: wgpu::RenderPipeline,
@@ -79,7 +143,8 @@ pub struct Gfx {
     atlas: TextAtlas,
     text_renderer: TextRenderer,
     viewport: Viewport,
-    texts: HashMap<TextKey, Buffer>,
+    texts: HashMap<TextKey, CachedText>,
+    text_tick: u64,
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -107,7 +172,10 @@ pub fn rgba8(hex: u32, a: f32) -> [u8; 4] {
 
 impl Gfx {
     pub fn new() -> Result<Gfx> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            ..Default::default()
+        });
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .context("no GPU adapter")?;
@@ -115,7 +183,7 @@ impl Gfx {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .context("GPU device")?;
@@ -237,6 +305,9 @@ impl Gfx {
             queue,
             screen_buf,
             screen_bind,
+            quad_buf: None,
+            quad_cap: 0,
+            instances: Vec::with_capacity(128),
             tex_layout,
             sampler,
             rect_pipe,
@@ -247,6 +318,7 @@ impl Gfx {
             text_renderer,
             viewport,
             texts: HashMap::new(),
+            text_tick: 0,
         })
     }
 
@@ -330,58 +402,77 @@ impl Gfx {
         Rc::new(Tex { bind })
     }
 
-    fn shape(&mut self, t: &Text) -> TextKey {
-        let key = (
-            t.text.clone(),
-            t.size.to_bits(),
-            t.wrap.map_or(0, f32::to_bits),
-            t.mono,
-        );
-        if !self.texts.contains_key(&key) {
-            let mut buf = Buffer::new(
-                &mut self.fonts,
-                Metrics::new(t.size, (t.size * 1.25).round()),
-            );
-            buf.set_wrap(
-                &mut self.fonts,
-                if t.wrap.is_some() {
-                    Wrap::Word
-                } else {
-                    Wrap::None
-                },
-            );
-            buf.set_size(&mut self.fonts, t.wrap, None);
-            let family = if t.mono {
-                Family::Monospace
-            } else {
-                Family::SansSerif
-            };
-            buf.set_text(
-                &mut self.fonts,
-                &t.text,
-                &Attrs::new().family(family),
-                Shaping::Advanced,
-            );
-            buf.shape_until_scroll(&mut self.fonts, false);
-            self.texts.insert(key.clone(), buf);
+    fn ensure_shaped(&mut self, text: &str, size: f32, wrap: Option<f32>, mono: bool) {
+        let kref = TextKeyRef {
+            text,
+            size: size.to_bits(),
+            wrap: wrap.map_or(0, f32::to_bits),
+            mono,
+        };
+        self.text_tick += 1;
+        let tick = self.text_tick;
+        if let Some(entry) = self.texts.get_mut(&kref as &dyn TextKeyLike) {
+            entry.last_used = tick;
+            return;
         }
-        key
+        let mut buf = Buffer::new(&mut self.fonts, Metrics::new(size, (size * 1.25).round()));
+        buf.set_wrap(
+            &mut self.fonts,
+            if wrap.is_some() {
+                Wrap::Word
+            } else {
+                Wrap::None
+            },
+        );
+        buf.set_size(&mut self.fonts, wrap, None);
+        let family = if mono {
+            Family::Monospace
+        } else {
+            Family::SansSerif
+        };
+        buf.set_text(
+            &mut self.fonts,
+            text,
+            &Attrs::new().family(family),
+            Shaping::Advanced,
+        );
+        buf.shape_until_scroll(&mut self.fonts, false);
+        self.texts.insert(
+            TextKey {
+                text: text.to_owned(),
+                size: kref.size,
+                wrap: kref.wrap,
+                mono,
+            },
+            CachedText {
+                buf,
+                last_used: tick,
+            },
+        );
+    }
+
+    fn evict_old_texts(&mut self, keep_since: u64) {
+        if self.texts.len() <= MAX_CACHED_TEXTS {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.texts.values().map(|e| e.last_used).collect();
+        ticks.sort_unstable();
+        let target = MAX_CACHED_TEXTS * 3 / 4;
+        let cutoff = ticks[ticks.len().saturating_sub(target)].min(keep_since);
+        self.texts.retain(|_, e| e.last_used >= cutoff);
     }
 
     /// Width in physical pixels of `text` on one line.
     pub fn text_width(&mut self, text: &str, size: f32, mono: bool) -> f32 {
-        let t = Text {
-            text: text.into(),
-            x: 0.0,
-            y: 0.0,
-            size,
-            color: [0; 4],
-            wrap: None,
+        self.ensure_shaped(text, size, None, mono);
+        let kref = TextKeyRef {
+            text,
+            size: size.to_bits(),
+            wrap: 0,
             mono,
-            clip: [0.0; 4],
         };
-        let key = self.shape(&t);
-        self.texts[&key]
+        self.texts[&kref as &dyn TextKeyLike]
+            .buf
             .layout_runs()
             .map(|r| r.line_w)
             .fold(0.0, f32::max)
@@ -389,18 +480,18 @@ impl Gfx {
 
     /// Height in physical pixels of `text` wrapped at `wrap` physical pixels.
     pub fn text_height(&mut self, text: &str, size: f32, wrap: f32, mono: bool) -> f32 {
-        let t = Text {
-            text: text.into(),
-            x: 0.0,
-            y: 0.0,
-            size,
-            color: [0; 4],
-            wrap: Some(wrap),
+        self.ensure_shaped(text, size, Some(wrap), mono);
+        let kref = TextKeyRef {
+            text,
+            size: size.to_bits(),
+            wrap: wrap.to_bits(),
             mono,
-            clip: [0.0; 4],
         };
-        let key = self.shape(&t);
-        self.texts[&key].layout_runs().count() as f32 * (size * 1.25).round()
+        self.texts[&kref as &dyn TextKeyLike]
+            .buf
+            .layout_runs()
+            .count() as f32
+            * (size * 1.25).round()
     }
 
     /// Draws the scene. Returns false when the surface needs another try.
@@ -433,25 +524,35 @@ impl Gfx {
             0,
             bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]),
         );
-        let instances: Vec<Quad> = scene
-            .quads
-            .iter()
-            .copied()
-            .chain(scene.images.iter().map(|(q, _, _)| *q))
-            .collect();
-        let instance_buf = (!instances.is_empty()).then(|| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::cast_slice(&instances),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-        });
 
-        if self.texts.len() > MAX_CACHED_TEXTS {
-            self.texts.clear();
+        self.instances.clear();
+        self.instances.extend_from_slice(&scene.quads);
+        self.instances
+            .extend(scene.images.iter().map(|(q, _, _)| *q));
+        let has_instances = !self.instances.is_empty();
+        if has_instances {
+            if self.instances.len() > self.quad_cap {
+                let cap = self.instances.len().next_power_of_two().max(64);
+                self.quad_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: (cap * std::mem::size_of::<Quad>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.quad_cap = cap;
+            }
+            if let Some(buf) = &self.quad_buf {
+                self.queue
+                    .write_buffer(buf, 0, bytemuck::cast_slice(&self.instances));
+            }
         }
-        let keys: Vec<TextKey> = scene.texts.iter().map(|t| self.shape(t)).collect();
+
+        let frame_start_tick = self.text_tick + 1;
+        for t in &scene.texts {
+            self.ensure_shaped(&t.text, t.size, t.wrap, t.mono);
+        }
+        self.evict_old_texts(frame_start_tick);
+
         self.viewport.update(
             &self.queue,
             Resolution {
@@ -459,19 +560,28 @@ impl Gfx {
                 height: h,
             },
         );
-        let areas = scene.texts.iter().zip(&keys).map(|(t, key)| TextArea {
-            buffer: &self.texts[key],
-            left: t.x,
-            top: t.y,
-            scale: 1.0,
-            bounds: TextBounds {
-                left: t.clip[0] as i32,
-                top: t.clip[1] as i32,
-                right: t.clip[2] as i32,
-                bottom: t.clip[3] as i32,
-            },
-            default_color: Color::rgba(t.color[0], t.color[1], t.color[2], t.color[3]),
-            custom_glyphs: &[],
+        let texts = &self.texts;
+        let areas = scene.texts.iter().map(|t| {
+            let kref = TextKeyRef {
+                text: &t.text,
+                size: t.size.to_bits(),
+                wrap: t.wrap.map_or(0, f32::to_bits),
+                mono: t.mono,
+            };
+            TextArea {
+                buffer: &texts[&kref as &dyn TextKeyLike].buf,
+                left: t.x,
+                top: t.y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: t.clip[0] as i32,
+                    top: t.clip[1] as i32,
+                    right: t.clip[2] as i32,
+                    bottom: t.clip[3] as i32,
+                },
+                default_color: Color::rgba(t.color[0], t.color[1], t.color[2], t.color[3]),
+                custom_glyphs: &[],
+            }
         });
         self.text_renderer
             .prepare(
@@ -503,27 +613,39 @@ impl Gfx {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some(buf) = &instance_buf {
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.set_bind_group(0, &self.screen_bind, &[]);
-                pass.set_pipeline(&self.rect_pipe);
-                pass.draw(0..4, 0..scene.quads.len() as u32);
-                pass.set_pipeline(&self.image_pipe);
-                for (i, (_, tex, clip)) in scene.images.iter().enumerate() {
-                    let x0 = clip[0].clamp(0.0, w as f32) as u32;
-                    let y0 = clip[1].clamp(0.0, h as f32) as u32;
-                    let x1 = clip[2].clamp(0.0, w as f32) as u32;
-                    let y1 = clip[3].clamp(0.0, h as f32) as u32;
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
+            if has_instances {
+                if let Some(buf) = &self.quad_buf {
+                    let bytes = (self.instances.len() * std::mem::size_of::<Quad>()) as u64;
+                    pass.set_vertex_buffer(0, buf.slice(..bytes));
+                    pass.set_bind_group(0, &self.screen_bind, &[]);
+                    pass.set_pipeline(&self.rect_pipe);
+                    pass.draw(0..4, 0..scene.quads.len() as u32);
+                    if !scene.images.is_empty() {
+                        pass.set_pipeline(&self.image_pipe);
+                        let mut last_scissor: Option<[u32; 4]> = None;
+                        for (i, (_, tex, clip)) in scene.images.iter().enumerate() {
+                            let x0 = clip[0].clamp(0.0, w as f32) as u32;
+                            let y0 = clip[1].clamp(0.0, h as f32) as u32;
+                            let x1 = clip[2].clamp(0.0, w as f32) as u32;
+                            let y1 = clip[3].clamp(0.0, h as f32) as u32;
+                            if x1 <= x0 || y1 <= y0 {
+                                continue;
+                            }
+                            let sc = [x0, y0, x1 - x0, y1 - y0];
+                            if last_scissor != Some(sc) {
+                                pass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+                                last_scissor = Some(sc);
+                            }
+                            let at = (scene.quads.len() + i) as u32;
+                            pass.set_bind_group(1, &tex.bind, &[]);
+                            pass.draw(0..4, at..at + 1);
+                        }
+                        // The text renderer clips by itself; it needs the whole surface.
+                        if last_scissor.is_some() {
+                            pass.set_scissor_rect(0, 0, w, h);
+                        }
                     }
-                    pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                    let at = (scene.quads.len() + i) as u32;
-                    pass.set_bind_group(1, &tex.bind, &[]);
-                    pass.draw(0..4, at..at + 1);
                 }
-                // The text renderer clips by itself; it needs the whole surface.
-                pass.set_scissor_rect(0, 0, w, h);
             }
             let _ = self
                 .text_renderer

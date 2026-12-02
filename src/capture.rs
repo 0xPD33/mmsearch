@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use image::RgbImage;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
@@ -176,7 +176,7 @@ delegate_noop!(State: ignore ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
 
-/// The shm formats that `decode` handles, best first.
+/// The shm formats that `decode_crop` handles, best first.
 const FORMATS: [wl_shm::Format; 6] = [
     wl_shm::Format::Xrgb8888,
     wl_shm::Format::Argb8888,
@@ -204,28 +204,55 @@ fn shm_file(size: u64) -> Result<File> {
     Ok(file)
 }
 
-fn decode(l: Layout, y_invert: bool, raw: &[u8]) -> RgbImage {
-    let mut img = RgbImage::new(l.width, l.height);
-    for (y, row) in img.chunks_exact_mut(l.width as usize * 3).enumerate() {
+/// Reads and decodes only the cropped rectangle from the shm file so a 4K monitor capture
+/// never allocates or converts pixels outside the selection.
+fn decode_crop(
+    file: &mut File,
+    l: Layout,
+    y_invert: bool,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+) -> Result<RgbImage> {
+    let mut img = RgbImage::new(cw, ch);
+    let mut row_buf = vec![0u8; cw as usize * 4];
+    let x_off = x0 as u64 * 4;
+    let stride = l.stride as u64;
+    for (y, dst_row) in img.chunks_exact_mut(cw as usize * 3).enumerate() {
+        let abs_y = y0 as usize + y;
         let sy = if y_invert {
-            l.height as usize - 1 - y
+            l.height as usize - 1 - abs_y
         } else {
-            y
+            abs_y
         };
-        let src = &raw[sy * l.stride as usize..][..l.width as usize * 4];
-        for (dst, px) in row.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
-            let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-            let ten = |s: u32| ((v >> s & 0x3ff) >> 2) as u8;
+        file.seek(SeekFrom::Start(sy as u64 * stride + x_off))?;
+        file.read_exact(&mut row_buf)?;
+        for (dst, px) in dst_row.chunks_exact_mut(3).zip(row_buf.chunks_exact(4)) {
             let rgb = match l.format {
                 wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => [px[0], px[1], px[2]],
-                wl_shm::Format::Xrgb2101010 => [ten(20), ten(10), ten(0)],
-                wl_shm::Format::Xbgr2101010 => [ten(0), ten(10), ten(20)],
+                wl_shm::Format::Xrgb2101010 => {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    [
+                        ((v >> 20 & 0x3ff) >> 2) as u8,
+                        ((v >> 10 & 0x3ff) >> 2) as u8,
+                        ((v & 0x3ff) >> 2) as u8,
+                    ]
+                }
+                wl_shm::Format::Xbgr2101010 => {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    [
+                        ((v & 0x3ff) >> 2) as u8,
+                        ((v >> 10 & 0x3ff) >> 2) as u8,
+                        ((v >> 20 & 0x3ff) >> 2) as u8,
+                    ]
+                }
                 _ => [px[2], px[1], px[0]],
             };
             dst.copy_from_slice(&rgb);
         }
     }
-    img
+    Ok(img)
 }
 
 /// Waits until `done` holds, failing on a compositor error.
@@ -246,8 +273,8 @@ fn wait(
     Ok(())
 }
 
-/// Captures one whole output and returns its logical origin and the pixels per logical unit.
-fn capture(output: Option<&str>) -> Result<(RgbImage, (i32, i32), f64)> {
+/// Captures the selected logical rectangle `(rx, ry, rw, rh)` from `output`.
+fn capture_cropped(output: Option<&str>, rect: [i32; 4]) -> Result<RgbImage> {
     let conn = Connection::connect_to_env().context("no Wayland connection")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();
@@ -288,7 +315,7 @@ fn capture(output: Option<&str>) -> Result<(RgbImage, (i32, i32), f64)> {
 
     let sources = globals.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ());
     let copier = globals.bind::<ExtImageCopyCaptureManagerV1, _, _>(&qh, 1..=1, ());
-    let (layout, y_invert, raw) = if let (Ok(sources), Ok(copier)) = (sources, copier) {
+    let (layout, y_invert, mut file) = if let (Ok(sources), Ok(copier)) = (sources, copier) {
         let session = copier.create_session(
             &sources.create_source(&wl_out, &qh, ()),
             Options::empty(),
@@ -307,7 +334,7 @@ fn capture(output: Option<&str>) -> Result<(RgbImage, (i32, i32), f64)> {
             height,
             stride: width * 4,
         };
-        let (mut file, buffer) = shm_buffer(&shm, &qh, layout)?;
+        let (file, buffer) = shm_buffer(&shm, &qh, layout)?;
         let frame = session.create_frame(&qh, ());
         frame.attach_buffer(&buffer);
         frame.damage_buffer(0, 0, width as i32, height as i32);
@@ -315,7 +342,7 @@ fn capture(output: Option<&str>) -> Result<(RgbImage, (i32, i32), f64)> {
         wait(&mut queue, &mut state, |s| s.ready)?;
         frame.destroy();
         session.destroy();
-        (layout, false, read_all(&mut file, layout)?)
+        (layout, false, file)
     } else {
         let manager: ZwlrScreencopyManagerV1 = globals.bind(&qh, 1..=3, ()).map_err(|_| {
             anyhow!("the compositor offers neither ext-image-copy-capture nor wlr-screencopy")
@@ -329,20 +356,25 @@ fn capture(output: Option<&str>) -> Result<(RgbImage, (i32, i32), f64)> {
         if !FORMATS.contains(&layout.format) {
             bail!("unsupported shm format {:?}", layout.format);
         }
-        let (mut file, buffer) = shm_buffer(&shm, &qh, layout)?;
+        let (file, buffer) = shm_buffer(&shm, &qh, layout)?;
         frame.copy(&buffer);
         wait(&mut queue, &mut state, |s| s.ready)?;
         frame.destroy();
-        (layout, state.y_invert, read_all(&mut file, layout)?)
+        (layout, state.y_invert, file)
     };
-    let img = decode(layout, y_invert, &raw);
 
     // niri reports fractional scales that wl_output rounds up.
     let (origin, scale) = match crate::niri::output_logical(&name) {
         Some(l) => ((l.x, l.y), layout.width as f64 / l.width as f64),
         None => (origin, wl_scale as f64),
     };
-    Ok((img, origin, scale))
+    let [x, y, w, h] = rect;
+    let px = |v: i32| (v as f64 * scale).round() as i64;
+    let x0 = px(x - origin.0).clamp(0, layout.width as i64 - 1) as u32;
+    let y0 = px(y - origin.1).clamp(0, layout.height as i64 - 1) as u32;
+    let cw = (px(w) as u32).clamp(1, layout.width - x0);
+    let ch = (px(h) as u32).clamp(1, layout.height - y0);
+    decode_crop(&mut file, layout, y_invert, x0, y0, cw, ch)
 }
 
 fn shm_buffer(shm: &WlShm, qh: &QueueHandle<State>, l: Layout) -> Result<(File, WlBuffer)> {
@@ -360,13 +392,6 @@ fn shm_buffer(shm: &WlShm, qh: &QueueHandle<State>, l: Layout) -> Result<(File, 
     );
     pool.destroy();
     Ok((file, buffer))
-}
-
-fn read_all(file: &mut File, l: Layout) -> Result<Vec<u8>> {
-    let mut raw = vec![0u8; l.stride as usize * l.height as usize];
-    file.rewind()?;
-    file.read_exact(&mut raw)?;
-    Ok(raw)
 }
 
 /// Runs `slurp` so the user selects a region, then captures it.
@@ -391,15 +416,6 @@ pub fn capture_region() -> Result<Option<RgbImage>> {
     let [x, y, w, h] = nums[..] else {
         bail!("unexpected slurp output: {text:?}")
     };
-
-    let (img, origin, scale) = capture(Some(name).filter(|n| !n.is_empty()))?;
-    // slurp reports global logical coordinates; the buffer starts at the output origin.
-    let px = |v: i32| (v as f64 * scale).round() as i64;
-    let x0 = px(x - origin.0).clamp(0, img.width() as i64 - 1) as u32;
-    let y0 = px(y - origin.1).clamp(0, img.height() as i64 - 1) as u32;
-    let cw = (px(w) as u32).clamp(1, img.width() - x0);
-    let ch = (px(h) as u32).clamp(1, img.height() - y0);
-    Ok(Some(
-        image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image(),
-    ))
+    let img = capture_cropped(Some(name).filter(|n| !n.is_empty()), [x, y, w, h])?;
+    Ok(Some(img))
 }

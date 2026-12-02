@@ -23,27 +23,33 @@ fn input_stream<T>(
     config: &cpal::StreamConfig,
     samples: Arc<Mutex<Vec<f32>>>,
     level: Arc<AtomicU32>,
+    cap: usize,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
-    let cap = (config.sample_rate.0 * MAX_SECONDS) as usize;
+    let inv_ch = 1.0 / channels.max(1) as f32;
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _| {
-            let mono: Vec<f32> = data
-                .chunks(channels)
-                .map(|frame| {
-                    frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32
-                })
-                .collect();
-            let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len().max(1) as f32).sqrt();
+            // Mix to mono and compute RMS directly into the pre-allocated buffer with zero heap
+            // allocations on the real-time audio callback thread.
+            let mut sum_sq = 0.0f32;
+            let mut count = 0usize;
+            if let Ok(mut buf) = samples.lock() {
+                for frame in data.chunks(channels) {
+                    let s = frame.iter().map(|&v| f32::from_sample(v)).sum::<f32>() * inv_ch;
+                    sum_sq += s * s;
+                    count += 1;
+                    if buf.len() < cap {
+                        buf.push(s);
+                    }
+                }
+            }
+            let rms = (sum_sq / count.max(1) as f32).sqrt();
             level.store(rms.to_bits(), Ordering::Relaxed);
-            let mut buf = samples.lock().unwrap();
-            let room = cap.saturating_sub(buf.len());
-            buf.extend(mono.into_iter().take(room));
         },
         |e| tracing::warn!("audio input: {e}"),
         None,
@@ -58,14 +64,15 @@ impl Recorder {
             .ok_or_else(|| anyhow!("no input device"))?;
         let supported = device.default_input_config()?;
         let config = supported.config();
-        let samples = Arc::new(Mutex::new(Vec::new()));
+        let cap = (config.sample_rate.0 * MAX_SECONDS) as usize;
+        let samples = Arc::new(Mutex::new(Vec::with_capacity(cap)));
         let level = Arc::new(AtomicU32::new(0));
         let (s, l) = (samples.clone(), level.clone());
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => input_stream::<f32>(&device, &config, s, l)?,
-            SampleFormat::I16 => input_stream::<i16>(&device, &config, s, l)?,
-            SampleFormat::U16 => input_stream::<u16>(&device, &config, s, l)?,
-            SampleFormat::I32 => input_stream::<i32>(&device, &config, s, l)?,
+            SampleFormat::F32 => input_stream::<f32>(&device, &config, s, l, cap)?,
+            SampleFormat::I16 => input_stream::<i16>(&device, &config, s, l, cap)?,
+            SampleFormat::U16 => input_stream::<u16>(&device, &config, s, l, cap)?,
+            SampleFormat::I32 => input_stream::<i32>(&device, &config, s, l, cap)?,
             f => return Err(anyhow!("unsupported sample format {f:?}")),
         };
         stream.play()?;

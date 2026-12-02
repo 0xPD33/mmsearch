@@ -10,11 +10,9 @@ use std::ptr;
 /// The model attends in both directions, so llama.cpp must get a whole prompt in one ubatch.
 pub const N_CTX: u32 = 8192;
 const IMAGE_TOKENS: i32 = 280;
-/// Text inputs that one `llama_process` call can pool separately.
-const MAX_SEQ: u32 = 16;
-/// Packed sequences still pay attention over the whole batch, so a small pack is faster.
-/// Measured on an RTX 5060 Ti: 1024 tokens gave 51 chunks/s, 8192 gave 30.
-const PACK_TOKENS: usize = 1024;
+/// Each input runs in its own `llama_process` call: bidirectional attention is O(N^2), so
+/// packing sequences together increases both compute and scratch RAM.
+const MAX_SEQ: u32 = 1;
 
 /// The model id that the store records; a change rebuilds the index.
 pub const MODEL_ID: &str = "embeddinggemma-2-Q8_0";
@@ -42,12 +40,24 @@ impl Media {
             data: img.as_raw().clone(),
         }
     }
+
+    /// Takes ownership of an `RgbImage` buffer without copying pixels.
+    pub fn from_rgb_image(img: image::RgbImage) -> Media {
+        let (width, height) = img.dimensions();
+        Media::Rgb {
+            width,
+            height,
+            data: img.into_raw(),
+        }
+    }
 }
 
 pub struct Embedder {
     model: *mut sys::llama_model,
     ctx: *mut sys::llama_context,
     mctx: *mut sys::mtmd_context,
+    /// Reused across calls via `llama_batch_ext_clear` to avoid repeated host allocations.
+    batch: *mut sys::llama_batch_ext,
     /// False when llama.cpp finds no GPU, for example without a Vulkan driver.
     pub gpu: bool,
 }
@@ -61,6 +71,7 @@ impl Embedder {
             model: ptr::null_mut(),
             ctx: ptr::null_mut(),
             mctx: ptr::null_mut(),
+            batch: ptr::null_mut(),
             gpu: false,
         };
         unsafe {
@@ -92,6 +103,9 @@ impl Embedder {
             cp.kv_unified = true;
             this.ctx = sys::llama_init_from_model(this.model, cp);
             ensure!(!this.ctx.is_null(), "cannot create the llama context");
+
+            this.batch = sys::llama_batch_ext_init(this.ctx);
+            ensure!(!this.batch.is_null(), "cannot create the llama batch");
 
             let mut mparams = sys::mtmd_context_params_default();
             mparams.use_gpu = true;
@@ -143,7 +157,7 @@ impl Embedder {
             ensure!(rc == 0, "mtmd_tokenize failed with {rc}");
 
             let n_embd = sys::llama_model_n_embd_inp(self.model) as usize;
-            let batch = Batch(sys::llama_batch_ext_init(self.ctx));
+            sys::llama_batch_ext_clear(self.batch);
             let mut pos: sys::llama_pos = 0;
 
             for i in 0..sys::mtmd_input_chunks_size(chunks.0) {
@@ -152,7 +166,11 @@ impl Embedder {
                     let mut n = 0;
                     let tokens = sys::mtmd_input_chunk_get_tokens_text(chunk, &mut n);
                     for &token in std::slice::from_raw_parts(tokens, n) {
-                        batch.push(sys::llama_batch_ext_add_token(batch.0, 0, token), pos)?;
+                        batch_push(
+                            self.batch,
+                            sys::llama_batch_ext_add_token(self.batch, 0, token),
+                            pos,
+                        )?;
                         pos += 1;
                     }
                 } else {
@@ -172,51 +190,37 @@ impl Embedder {
                             n_rows: 1,
                             n_embd,
                         };
-                        batch.push(sys::llama_batch_ext_add_embd(batch.0, 0, embd), pos)?;
+                        batch_push(
+                            self.batch,
+                            sys::llama_batch_ext_add_embd(self.batch, 0, embd),
+                            pos,
+                        )?;
                         pos += 1;
                     }
                 }
             }
-            self.process(&batch)?;
+            self.process()?;
             self.pooled(0)
         }
     }
 
-    /// Embeds text-only inputs, several per `llama_process` call. Each input is cut to fit the context.
+    /// Embeds text-only inputs, one sequence per `llama_process` call. Each input is cut to fit the context.
     pub fn embed_texts(&mut self, prompts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let token_lists = prompts
-            .iter()
-            .map(|p| self.tokenize(p))
-            .collect::<Result<Vec<_>>>()?;
         let mut out = Vec::with_capacity(prompts.len());
-        let mut start = 0;
-        while start < token_lists.len() {
-            // Pack inputs until the context or the sequence limit is full.
-            let mut end = start;
-            let mut total = 0;
-            while end < token_lists.len()
-                && end - start < MAX_SEQ as usize
-                && (end == start || total + token_lists[end].len() <= PACK_TOKENS)
-            {
-                total += token_lists[end].len();
-                end += 1;
-            }
+        for p in prompts {
+            let tokens = self.tokenize(p)?;
             unsafe {
-                let batch = Batch(sys::llama_batch_ext_init(self.ctx));
-                for (seq, tokens) in token_lists[start..end].iter().enumerate() {
-                    for (pos, &t) in tokens.iter().enumerate() {
-                        batch.push(
-                            sys::llama_batch_ext_add_token(batch.0, seq as i32, t),
-                            pos as i32,
-                        )?;
-                    }
+                sys::llama_batch_ext_clear(self.batch);
+                for (pos, &t) in tokens.iter().enumerate() {
+                    batch_push(
+                        self.batch,
+                        sys::llama_batch_ext_add_token(self.batch, 0, t),
+                        pos as i32,
+                    )?;
                 }
-                self.process(&batch)?;
-                for seq in 0..end - start {
-                    out.push(self.pooled(seq as i32)?);
-                }
+                self.process()?;
+                out.push(self.pooled(0)?);
             }
-            start = end;
         }
         Ok(out)
     }
@@ -224,7 +228,8 @@ impl Embedder {
     fn tokenize(&self, text: &str) -> Result<Vec<sys::llama_token>> {
         unsafe {
             let vocab = sys::llama_model_get_vocab(self.model);
-            let mut tokens = vec![0; text.len() + 8];
+            let guess = (text.len() / 2 + 16).min(N_CTX as usize + 16);
+            let mut tokens = vec![0; guess];
             let mut n = sys::llama_tokenize(
                 vocab,
                 text.as_ptr().cast(),
@@ -254,12 +259,12 @@ impl Embedder {
         }
     }
 
-    unsafe fn process(&self, batch: &Batch) -> Result<()> {
+    unsafe fn process(&self) -> Result<()> {
         let mem = sys::llama_get_memory(self.ctx);
         if !mem.is_null() {
             sys::llama_memory_clear(mem, true);
         }
-        let rc = sys::llama_process(self.ctx, sys::LLAMA_PROCESS_TYPE_DECODE, batch.0);
+        let rc = sys::llama_process(self.ctx, sys::LLAMA_PROCESS_TYPE_DECODE, self.batch);
         ensure!(rc == 0, "llama_process failed with {rc}");
         Ok(())
     }
@@ -271,7 +276,8 @@ impl Embedder {
         let mut v = std::slice::from_raw_parts(out, n_out).to_vec();
         let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         ensure!(norm.is_finite() && norm > 0.0, "embedding norm is {norm}");
-        v.iter_mut().for_each(|x| *x /= norm);
+        let inv = 1.0 / norm;
+        v.iter_mut().for_each(|x| *x *= inv);
         Ok(v)
     }
 
@@ -318,6 +324,10 @@ impl Embedder {
 impl Drop for Embedder {
     fn drop(&mut self) {
         unsafe {
+            // Free dependent resources before the context and model they reference.
+            if !self.batch.is_null() {
+                sys::llama_batch_ext_free(self.batch);
+            }
             if !self.mctx.is_null() {
                 sys::mtmd_free(self.mctx);
             }
@@ -389,26 +399,22 @@ impl Drop for Chunks {
     }
 }
 
-struct Batch(*mut sys::llama_batch_ext);
-impl Batch {
-    /// Gives the entry at `idx` its position and marks it for output.
-    unsafe fn push(&self, idx: i32, pos: sys::llama_pos) -> Result<()> {
-        ensure!(idx >= 0, "llama_batch_ext add failed with {idx}");
-        // M-RoPE models read up to 4 positions; this model reads only the first.
-        let p = [pos; 4];
-        ensure!(
-            sys::llama_batch_ext_set_pos(self.0, idx, p.as_ptr()),
-            "set_pos failed"
-        );
-        ensure!(
-            sys::llama_batch_ext_set_output_embd(self.0, idx, true),
-            "set_output_embd failed"
-        );
-        Ok(())
-    }
-}
-impl Drop for Batch {
-    fn drop(&mut self) {
-        unsafe { sys::llama_batch_ext_free(self.0) }
-    }
+/// Gives the batch entry at `idx` its position and marks it for output.
+unsafe fn batch_push(
+    batch: *mut sys::llama_batch_ext,
+    idx: i32,
+    pos: sys::llama_pos,
+) -> Result<()> {
+    ensure!(idx >= 0, "llama_batch_ext add failed with {idx}");
+    // M-RoPE models read up to 4 positions; this model reads only the first.
+    let p = [pos; 4];
+    ensure!(
+        sys::llama_batch_ext_set_pos(batch, idx, p.as_ptr()),
+        "set_pos failed"
+    );
+    ensure!(
+        sys::llama_batch_ext_set_output_embd(batch, idx, true),
+        "set_output_embd failed"
+    );
+    Ok(())
 }

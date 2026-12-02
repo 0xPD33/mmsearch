@@ -5,8 +5,9 @@ use super::gfx::{lin, rgba8, Gfx, Quad, Scene, Tex, Text};
 use crate::types::{Filter, Hit, Kind};
 use chrono::{DateTime, Datelike, Local};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const WIN_W: f32 = 920.0;
@@ -177,19 +178,20 @@ fn prefix_width(g: &mut Gfx, s: f32, prefix: &str, size: f32) -> f32 {
     width(g, s, &format!("{prefix}|"), size) - width(g, s, "|", size)
 }
 
-/// Byte ranges in `line` of the query words with 2 or more characters, ignoring case.
+/// Byte ranges in `line` of the pre-lowercased query words with 2 or more characters.
 /// One-character words would mark most of the line.
-fn word_matches(line: &str, query: &str) -> Vec<Range<usize>> {
+fn word_matches(line: &str, words: &[String]) -> Vec<Range<usize>> {
+    if words.is_empty() {
+        return Vec::new();
+    }
     let lower = line.to_lowercase();
     // Lowercasing can change byte lengths; then the offsets do not map back to `line`.
     if lower.len() != line.len() {
         return Vec::new();
     }
     let mut ranges = Vec::new();
-    for w in query.split_whitespace().map(str::to_lowercase) {
-        if w.chars().count() > 1 {
-            ranges.extend(lower.match_indices(&w).map(|(i, m)| i..i + m.len()));
-        }
+    for w in words {
+        ranges.extend(lower.match_indices(w.as_str()).map(|(i, m)| i..i + m.len()));
     }
     ranges.retain(|r| line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
     ranges
@@ -317,9 +319,9 @@ fn file_name(hit: &Hit) -> String {
 }
 
 pub fn home_relative(dir: &Path) -> String {
-    let rel =
-        std::env::var_os("HOME").and_then(|h| dir.strip_prefix(h).ok().map(Path::to_path_buf));
-    match rel {
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let home = HOME.get_or_init(|| std::env::var_os("HOME").map(PathBuf::from));
+    match home.as_deref().and_then(|h| dir.strip_prefix(h).ok()) {
         Some(r) if r.as_os_str().is_empty() => "~".into(),
         Some(r) => format!("~/{}", r.display()),
         None => dir.display().to_string(),
@@ -356,15 +358,14 @@ fn tag(hit: &Hit) -> (String, u32) {
 }
 
 /// "now", "5 min", "3 h", "4 d", then a date.
-fn age(modified: i64) -> String {
-    let now = Local::now();
-    match now.timestamp() - modified {
+fn age(modified: i64, now_ts: i64, now_year: i32) -> String {
+    match now_ts - modified {
         ..60 => "now".into(),
         d @ ..3_600 => format!("{} min", d / 60),
         d @ ..86_400 => format!("{} h", d / 3_600),
         d @ ..604_800 => format!("{} d", d / 86_400),
         _ => match DateTime::from_timestamp(modified, 0).map(|t| t.with_timezone(&Local)) {
-            Some(t) if t.year() == now.year() => t.format("%-d %b").to_string(),
+            Some(t) if t.year() == now_year => t.format("%-d %b").to_string(),
             Some(t) => t.format("%b %Y").to_string(),
             None => String::new(),
         },
@@ -708,6 +709,15 @@ fn list(g: &mut Gfx, p: &mut Painter, st: &State) {
         return;
     }
     let row_clip = [lx, ly, lx + lw - 14.0, ly + lh];
+    let now = Local::now();
+    let (now_ts, now_year) = (now.timestamp(), now.year());
+    let query_words: Vec<String> = st
+        .query
+        .text
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() > 1)
+        .collect();
     for i in visible_rows(st.scroll, st.hits.len()) {
         let hit = &st.hits[i];
         let y = ly + i as f32 * ROW_H - st.scroll;
@@ -723,7 +733,6 @@ fn list(g: &mut Gfx, p: &mut Painter, st: &State) {
         }
 
         // A thumbnail for images and videos, else a kind badge.
-        let (label, color) = tag(hit);
         let thumb = matches!(hit.kind, Kind::Image | Kind::Video)
             .then(|| st.thumbs.get(&hit.path))
             .flatten();
@@ -734,6 +743,7 @@ fn list(g: &mut Gfx, p: &mut Painter, st: &State) {
             let (tx, ty) = (lx + 8.0 + (THUMB - w) / 2.0, y + 5.0 + (THUMB - h) / 2.0);
             p.image(tx, ty, w, h, &t.tex, 5.0, list_clip);
         } else {
+            let (label, color) = tag(hit);
             let bw = 44.0;
             if let Some((t, h)) = band(y + 18.0, 20.0) {
                 p.rect(lx + 8.0, t, bw, h, color, 0.14, 5.0, None);
@@ -752,7 +762,7 @@ fn list(g: &mut Gfx, p: &mut Painter, st: &State) {
         let tx = lx + 64.0;
         let mut name_right = row_clip[2];
         if let Some(m) = hit.modified {
-            let when = age(m);
+            let when = age(m, now_ts, now_year);
             let ww = width(g, s, &when, 11.0);
             let wx = lx + lw - 20.0 - ww;
             p.text(&when, wx, y + 9.0, 11.0, DIM, row_clip);
@@ -781,7 +791,7 @@ fn list(g: &mut Gfx, p: &mut Painter, st: &State) {
                 .unwrap_or("")
                 .trim();
             if let Some((t, h)) = band(y + 39.0, 15.0) {
-                for r in word_matches(line, &st.query.text) {
+                for r in word_matches(line, &query_words) {
                     let x0 = tx + prefix_width(g, s, &line[..r.start], 11.0);
                     let x1 = (tx + prefix_width(g, s, &line[..r.end], 11.0)).min(row_clip[2]);
                     if x1 > x0 {
