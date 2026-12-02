@@ -4,16 +4,20 @@ use super::draw::{self, ERROR_SECS, NOTICE_SECS, PREVIEW_TEXT, ROW_H, WIN_H, WIN
 use super::field::Field;
 use super::gfx::{Gfx, Target, Tex};
 use super::voice::Recorder;
-use super::{UiEvent, UiRequest, UiSender};
+use super::{UiEvent, UiHandles, UiRequest, UiSender};
+use crate::embed::MODEL_ID;
+use crate::store::Store;
 use crate::thumbs;
 use crate::types::{Filter, Hit, Kind, Status};
 use anyhow::Result;
 use chrono::{DateTime, Local};
-use std::collections::{HashMap, HashSet};
+use rusqlite::InterruptHandle;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,11 +33,13 @@ use winit::window::{WindowAttributes, WindowId};
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const PREVIEW_EDGE: u32 = 1280;
 const TEXT_PREVIEW_BYTES: usize = 4000;
+const PREVIEW_CHUNK_CHARS: usize = 2000;
+const PREVIEW_CACHE_CAP: usize = 16;
 const CHIP_EDGE: u32 = 1536;
 /// Twice the row thumbnail size, for HiDPI outputs.
 const ROW_THUMB_EDGE: u32 = 96;
-/// Row thumbnails kept on the GPU, at about 37 KB each.
-const MAX_ROW_THUMBS: usize = 1500;
+/// Row thumbnails kept on the GPU in an LRU cache.
+const MAX_ROW_THUMBS: usize = 256;
 /// Rows per mouse wheel notch.
 const WHEEL_ROWS: f32 = 3.0;
 /// The time constant of the scroll animation.
@@ -47,6 +53,7 @@ const MAX_COPY_BYTES: u64 = 50 << 20;
 pub struct Thumb {
     pub tex: Rc<Tex>,
     pub dims: (u32, u32),
+    last_used: u64,
 }
 
 pub struct Preview {
@@ -55,6 +62,9 @@ pub struct Preview {
     pub dims: (u32, u32),
     pub text: Option<String>,
     pub meta: String,
+    chunk_id: Option<i64>,
+    /// Cached `(scale_bits, logical_height)` for `scroll_preview`.
+    text_height: Option<(u32, f32)>,
 }
 
 #[derive(Default)]
@@ -62,7 +72,7 @@ pub struct State {
     pub query: Field,
     pub chip: Option<Arc<image::RgbImage>>,
     pub chip_tex: Option<Rc<Tex>>,
-    pub audio: Option<Vec<f32>>,
+    pub audio: Option<Arc<Vec<f32>>>,
     pub filter: Filter,
     pub hits: Vec<Hit>,
     pub sel: usize,
@@ -83,10 +93,19 @@ pub struct State {
     pub thumbs: HashMap<PathBuf, Thumb>,
 }
 
+struct PreviewJob {
+    path: PathBuf,
+    kind: Kind,
+    file_id: Option<i64>,
+    chunk_id: Option<i64>,
+    want_text: bool,
+}
+
 struct Loaded {
     path: PathBuf,
     image: Option<image::RgbaImage>,
     text: Option<String>,
+    meta: Option<String>,
 }
 
 enum Msg {
@@ -94,6 +113,7 @@ enum Msg {
     Thumb(PathBuf, Option<image::RgbaImage>),
     PastedImage(image::RgbImage),
     PastedText(String),
+    Notice(String),
     Error(String),
 }
 
@@ -113,11 +133,14 @@ impl Wake {
 
 struct App {
     requests: Sender<UiRequest>,
+    latest_search: Arc<AtomicU64>,
+    sql_interrupt: Arc<InterruptHandle>,
     /// Preview loads for the one worker thread.
-    previews: Sender<(PathBuf, Kind, bool)>,
+    previews: Sender<PreviewJob>,
     /// Row thumbnail loads, and the paths already asked for.
     thumb_jobs: Sender<(PathBuf, Kind)>,
     thumbs_asked: HashSet<PathBuf>,
+    thumb_tick: u64,
     /// `st.scroll` eases toward this value.
     scroll_target: f32,
     last_frame: Option<Instant>,
@@ -149,23 +172,30 @@ struct App {
     opened_at: Option<Instant>,
 }
 
-pub fn run(requests: Sender<UiRequest>, ready: impl FnOnce(UiSender)) -> Result<()> {
+pub fn run(
+    requests: Sender<UiRequest>,
+    handles: UiHandles,
+    ready: impl FnOnce(UiSender),
+) -> Result<()> {
     let event_loop = EventLoop::new()?;
     let proxy = event_loop.create_proxy();
     let (tx, events) = channel();
     ready(UiSender::new(tx, proxy.clone()));
     let (mtx, msgs) = channel();
     let wake = Wake { tx: mtx, proxy };
-    let previews = preview_worker(wake.clone());
+    let previews = preview_worker(handles.db, wake.clone());
     let thumb_jobs = thumb_worker(wake.clone());
     let app = App {
         requests,
+        latest_search: handles.latest_search,
+        sql_interrupt: handles.sql_interrupt,
         events,
         msgs,
         wake,
         previews,
         thumb_jobs,
         thumbs_asked: HashSet::new(),
+        thumb_tick: 0,
         scroll_target: 0.0,
         last_frame: None,
         pointer: None,
@@ -243,101 +273,210 @@ fn meta_line(path: &Path) -> String {
     }
 }
 
-fn load_preview(path: PathBuf, kind: Kind, want_text: bool) -> Loaded {
-    let mut out = Loaded {
-        path,
-        image: None,
-        text: None,
-    };
-    match kind {
-        Kind::Image => {
-            out.image = thumbs::open_image(&out.path)
-                .ok()
-                .map(|i| i.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE).to_rgba8());
-        }
-        Kind::Video => out.image = thumbs::load(&out.path),
-        _ if want_text => {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            if let Ok(f) = std::fs::File::open(&out.path) {
-                let _ = f.take(TEXT_PREVIEW_BYTES as u64).read_to_end(&mut buf);
-            }
-            // Binary files show no text.
-            if !buf.is_empty() && !buf.contains(&0) {
-                out.text = Some(String::from_utf8_lossy(&buf).into_owned());
-            }
-        }
-        _ => {}
+fn quick_meta(modified: Option<i64>) -> String {
+    match modified.and_then(|ts| DateTime::from_timestamp(ts, 0)) {
+        Some(t) => format!(
+            "modified {}",
+            t.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+        ),
+        None => String::new(),
     }
-    out
 }
 
-/// One thread loads previews and skips to the newest request, so holding an arrow key over
-/// large photos never queues a decode per step. A photo shows its cached thumbnail first.
-fn preview_worker(wake: Wake) -> Sender<(PathBuf, Kind, bool)> {
-    let (tx, rx) = channel::<(PathBuf, Kind, bool)>();
-    std::thread::spawn(move || {
-        let mut next = None;
-        loop {
-            let mut job = match next.take() {
-                Some(j) => j,
-                None => match rx.recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
-                },
-            };
-            while let Ok(newer) = rx.try_recv() {
-                job = newer;
+fn load_text_preview(store: &mut Option<Store>, db: &Path, job: &PreviewJob) -> Option<String> {
+    if job.chunk_id.is_some() || job.file_id.is_some() {
+        if store.is_none() {
+            *store = Store::open_light(db, MODEL_ID).ok();
+        }
+        if let Some(s) = store.as_ref() {
+            let body = job
+                .chunk_id
+                .and_then(|id| s.chunk_text(id).ok().flatten())
+                .or_else(|| job.file_id.and_then(|id| s.first_text(id).ok().flatten()));
+            if let Some(b) = body {
+                return Some(b.chars().take(PREVIEW_CHUNK_CHARS).collect());
             }
-            let (path, kind, want_text) = job;
-            if kind == Kind::Image {
-                if let Some(small) = thumbs::load(&path) {
-                    wake.send(Msg::Preview(Loaded {
-                        path: path.clone(),
-                        image: Some(small),
-                        text: None,
-                    }));
-                    // The selection moved on: the full decode of this photo is wasted work.
-                    if let Ok(newer) = rx.try_recv() {
-                        next = Some(newer);
-                        continue;
+        }
+    }
+    if job.kind == Kind::Pdf {
+        return None;
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(&job.path) {
+        let _ = f.take(TEXT_PREVIEW_BYTES as u64).read_to_end(&mut buf);
+    }
+    // Binary files show no text.
+    if !buf.is_empty() && !buf.contains(&0) {
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    } else {
+        None
+    }
+}
+
+fn cache_get_image(
+    cache: &mut VecDeque<(PathBuf, image::RgbaImage)>,
+    path: &Path,
+) -> Option<image::RgbaImage> {
+    let pos = cache.iter().position(|(p, _)| p == path)?;
+    let entry = cache.remove(pos)?;
+    let img = entry.1.clone();
+    cache.push_front(entry);
+    Some(img)
+}
+
+fn cache_put_image(
+    cache: &mut VecDeque<(PathBuf, image::RgbaImage)>,
+    path: PathBuf,
+    img: image::RgbaImage,
+) {
+    if let Some(pos) = cache.iter().position(|(p, _)| p == &path) {
+        cache.remove(pos);
+    }
+    cache.push_front((path, img));
+    while cache.len() > PREVIEW_CACHE_CAP {
+        cache.pop_back();
+    }
+}
+
+/// One thread loads previews, metadata and SQLite text chunks off the UI thread, skipping
+/// to the newest request so rapid navigation never builds a decode backlog.
+fn preview_worker(db: PathBuf, wake: Wake) -> Sender<PreviewJob> {
+    let (tx, rx) = channel::<PreviewJob>();
+    std::thread::Builder::new()
+        .name("preview".into())
+        .spawn(move || {
+            let mut next = None;
+            let mut store: Option<Store> = None;
+            let mut img_cache: VecDeque<(PathBuf, image::RgbaImage)> =
+                VecDeque::with_capacity(PREVIEW_CACHE_CAP);
+            loop {
+                let mut job = match next.take() {
+                    Some(j) => j,
+                    None => match rx.recv() {
+                        Ok(j) => j,
+                        Err(_) => return,
+                    },
+                };
+                while let Ok(newer) = rx.try_recv() {
+                    job = newer;
+                }
+                let meta = meta_line(&job.path);
+                match job.kind {
+                    Kind::Image => {
+                        if let Some(cached) = cache_get_image(&mut img_cache, &job.path) {
+                            wake.send(Msg::Preview(Loaded {
+                                path: job.path,
+                                image: Some(cached),
+                                text: None,
+                                meta: Some(meta),
+                            }));
+                            continue;
+                        }
+                        if let Some(small) = thumbs::load(&job.path) {
+                            wake.send(Msg::Preview(Loaded {
+                                path: job.path.clone(),
+                                image: Some(small),
+                                text: None,
+                                meta: Some(meta.clone()),
+                            }));
+                            // The selection moved on: the full decode of this photo is wasted work.
+                            if let Ok(newer) = rx.try_recv() {
+                                next = Some(newer);
+                                continue;
+                            }
+                        } else {
+                            wake.send(Msg::Preview(Loaded {
+                                path: job.path.clone(),
+                                image: None,
+                                text: None,
+                                meta: Some(meta.clone()),
+                            }));
+                        }
+                        let full = thumbs::open_image(&job.path)
+                            .ok()
+                            .map(|i| i.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE).to_rgba8());
+                        if let Some(img) = &full {
+                            cache_put_image(&mut img_cache, job.path.clone(), img.clone());
+                        }
+                        wake.send(Msg::Preview(Loaded {
+                            path: job.path,
+                            image: full,
+                            text: None,
+                            meta: Some(meta),
+                        }));
+                    }
+                    Kind::Video => {
+                        let poster = thumbs::load(&job.path);
+                        wake.send(Msg::Preview(Loaded {
+                            path: job.path,
+                            image: poster,
+                            text: None,
+                            meta: Some(meta),
+                        }));
+                    }
+                    _ => {
+                        let text = if job.want_text {
+                            load_text_preview(&mut store, &db, &job)
+                        } else {
+                            None
+                        };
+                        wake.send(Msg::Preview(Loaded {
+                            path: job.path,
+                            image: None,
+                            text,
+                            meta: Some(meta),
+                        }));
                     }
                 }
             }
-            wake.send(Msg::Preview(load_preview(path, kind, want_text)));
-        }
-    });
+        })
+        .expect("spawn preview worker");
     tx
 }
 
-/// Loads row thumbnails, newest request first: those are the rows on screen now.
+/// Loads row thumbnails, newest request first: visible rows are pushed last so they decode first.
 fn thumb_worker(wake: Wake) -> Sender<(PathBuf, Kind)> {
     let (tx, rx) = channel::<(PathBuf, Kind)>();
-    std::thread::spawn(move || {
-        let mut queue = Vec::new();
-        loop {
-            if queue.is_empty() {
-                match rx.recv() {
-                    Ok(j) => queue.push(j),
-                    Err(_) => return,
+    std::thread::Builder::new()
+        .name("thumbs".into())
+        .spawn(move || {
+            let mut queue = Vec::new();
+            loop {
+                if queue.is_empty() {
+                    match rx.recv() {
+                        Ok(j) => queue.push(j),
+                        Err(_) => return,
+                    }
                 }
+                queue.extend(rx.try_iter());
+                let Some((path, kind)) = queue.pop() else {
+                    continue;
+                };
+                let small = if let Some(cached) = thumbs::load(&path) {
+                    Some(
+                        image::DynamicImage::ImageRgba8(cached)
+                            .thumbnail(ROW_THUMB_EDGE, ROW_THUMB_EDGE)
+                            .to_rgba8(),
+                    )
+                } else if kind == Kind::Image {
+                    thumbs::open_image(&path).ok().map(|img| {
+                        // Scale down from the 256 px cached thumbnail instead of scaling the
+                        // full-resolution source a second time.
+                        match thumbs::store_and_return(&path, &img) {
+                            Ok(thumb256) => image::DynamicImage::ImageRgba8(thumb256)
+                                .thumbnail(ROW_THUMB_EDGE, ROW_THUMB_EDGE)
+                                .to_rgba8(),
+                            Err(_) => img.thumbnail(ROW_THUMB_EDGE, ROW_THUMB_EDGE).to_rgba8(),
+                        }
+                    })
+                } else {
+                    None
+                };
+                wake.send(Msg::Thumb(path, small));
             }
-            queue.extend(rx.try_iter());
-            let Some((path, kind)) = queue.pop() else {
-                continue;
-            };
-            let img = thumbs::load(&path)
-                .map(image::DynamicImage::ImageRgba8)
-                .or_else(|| {
-                    // Not indexed yet: make the thumbnail now and share it through the cache.
-                    let img = (kind == Kind::Image).then(|| thumbs::open_image(&path).ok())??;
-                    let _ = thumbs::store(&path, &img);
-                    Some(img)
-                });
-            let small = img.map(|i| i.thumbnail(ROW_THUMB_EDGE, ROW_THUMB_EDGE).to_rgba8());
-            wake.send(Msg::Thumb(path, small));
-        }
-    });
+        })
+        .expect("spawn thumb worker");
     tx
 }
 
@@ -358,27 +497,35 @@ impl App {
         self.st.hits.get(self.st.sel)
     }
 
+    fn has_query(&self) -> bool {
+        !self.st.query.is_empty() || self.st.chip.is_some() || self.st.audio.is_some()
+    }
+
+    fn reset_transient_state(&mut self) {
+        let status = std::mem::take(&mut self.st.status);
+        let error = self.st.error.take();
+        let thumbs = std::mem::take(&mut self.st.thumbs);
+        // A thumbnail that was missing, say for a video not indexed yet, gets another try.
+        self.thumbs_asked.retain(|p| thumbs.contains_key(p));
+        let id = self.st.search_id;
+        self.st = State {
+            status,
+            error,
+            thumbs,
+            search_id: id,
+            ..State::default()
+        };
+        self.scroll_target = 0.0;
+        self.moved = false;
+    }
+
     fn open_window(&mut self, el: &dyn ActiveEventLoop) {
         if self.open.is_some() {
             return;
         }
         self.opened_at = Some(Instant::now());
         if self.fresh {
-            let status = std::mem::take(&mut self.st.status);
-            let error = self.st.error.take();
-            let thumbs = std::mem::take(&mut self.st.thumbs);
-            // A thumbnail that was missing, say for a video not indexed yet, gets another try.
-            self.thumbs_asked.retain(|p| thumbs.contains_key(p));
-            let id = self.st.search_id;
-            self.st = State {
-                status,
-                error,
-                thumbs,
-                search_id: id,
-                ..State::default()
-            };
-            self.scroll_target = 0.0;
-            self.moved = false;
+            self.reset_transient_state();
             self.fresh = false;
         }
         if self.gfx.is_none() {
@@ -427,7 +574,7 @@ impl App {
         self.refresh_preview();
     }
 
-    /// Destroys the window and surface; the GPU state stays.
+    /// Destroys the window and surface; releases preview/chip/hit buffers immediately when closed.
     fn close(&mut self, keep_state: bool) {
         if self.open.take().is_none() {
             return;
@@ -441,6 +588,14 @@ impl App {
         // A new surface starts with the default pointer.
         self.cursor = CursorIcon::Default;
         self.fresh = !keep_state;
+        if !keep_state {
+            // Cancel any in-flight search and free VRAM/RAM held by preview, chip and hit list.
+            self.st.search_id += 1;
+            self.latest_search
+                .store(self.st.search_id, Ordering::Release);
+            self.sql_interrupt.interrupt();
+            self.reset_transient_state();
+        }
     }
 
     fn notice(&mut self, msg: &str) {
@@ -450,14 +605,30 @@ impl App {
 
     fn search(&mut self) {
         self.st.search_id += 1;
-        self.st.pending = true;
+        let id = self.st.search_id;
+        // Signal staleness and interrupt SQLite before sending the new request so only older
+        // queries can ever be interrupted.
+        self.latest_search.store(id, Ordering::Release);
+        self.sql_interrupt.interrupt();
         self.moved = false;
+        if !self.has_query() {
+            self.st.hits.clear();
+            self.st.pending = false;
+            self.st.sel = 0;
+            self.scroll_target = 0.0;
+            self.st.scroll = 0.0;
+            self.refresh_preview();
+            self.redraw();
+            return;
+        }
+        self.st.pending = true;
         let _ = self.requests.send(UiRequest::Search {
-            id: self.st.search_id,
+            id,
             text: self.st.query.text.clone(),
             image: self.st.chip.clone(),
             audio: self.st.audio.clone(),
             filter: self.st.filter,
+            sent_at: Instant::now(),
         });
         self.redraw();
     }
@@ -474,7 +645,7 @@ impl App {
         if let Some(g) = &self.gfx {
             self.st.chip_tex = Some(g.upload(&img.to_rgba8()));
         }
-        self.st.chip = Some(Arc::new(img.to_rgb8()));
+        self.st.chip = Some(Arc::new(img.into_rgb8()));
         self.search();
     }
 
@@ -523,28 +694,75 @@ impl App {
     /// Scrolls long preview text. Returns false if the preview has no text to scroll.
     fn scroll_preview(&mut self, dy: f32) -> bool {
         let s = self.scale();
-        let text = match &self.st.preview {
-            Some(p) if p.tex.is_none() => p.text.clone(),
-            _ => None,
-        };
-        let (Some(text), Some(g)) = (text, self.gfx.as_mut()) else {
+        let s_bits = s.to_bits();
+        let (Some(pv), Some(g)) = (self.st.preview.as_mut(), self.gfx.as_mut()) else {
             return false;
         };
-        let max = (draw::preview_text_height(g, s, &text) - PREVIEW_TEXT[3]).max(0.0);
+        if pv.tex.is_some() {
+            return false;
+        }
+        let Some(text) = pv.text.as_deref() else {
+            return false;
+        };
+        let height = match pv.text_height {
+            Some((bits, h)) if bits == s_bits => h,
+            _ => {
+                let h = draw::preview_text_height(g, s, text);
+                pv.text_height = Some((s_bits, h));
+                h
+            }
+        };
+        let max = (height - PREVIEW_TEXT[3]).max(0.0);
         self.st.preview_scroll = (self.st.preview_scroll - dy).clamp(0.0, max);
         self.redraw();
         true
     }
 
-    /// Asks for the thumbnails of the visible rows and of the next page.
-    fn request_thumbs(&mut self) {
-        if self.thumbs_asked.len() > MAX_ROW_THUMBS {
-            self.thumbs_asked.clear();
-            self.st.thumbs.clear();
+    fn evict_old_thumbs(&mut self) {
+        if self.st.thumbs.len() <= MAX_ROW_THUMBS {
+            if self.thumbs_asked.len() > MAX_ROW_THUMBS * 4 {
+                self.thumbs_asked.retain(|p| self.st.thumbs.contains_key(p));
+            }
+            return;
         }
+        let mut ticks: Vec<u64> = self.st.thumbs.values().map(|t| t.last_used).collect();
+        ticks.sort_unstable();
+        let keep = MAX_ROW_THUMBS * 3 / 4;
+        let cutoff = ticks[ticks.len().saturating_sub(keep)];
+        self.st.thumbs.retain(|path, t| {
+            let keep = t.last_used >= cutoff;
+            if !keep {
+                self.thumbs_asked.remove(path);
+            }
+            keep
+        });
+    }
+
+    /// Asks for the thumbnails of the visible rows and of the next page.
+    /// Pushes off-screen rows first and visible rows last (reversed) so the LIFO worker decodes
+    /// visible rows from top to bottom first.
+    fn request_thumbs(&mut self) {
         let n = self.st.hits.len();
         let rows = draw::visible_rows(self.st.scroll, n);
-        for hit in &self.st.hits[rows.start..(rows.end + draw::page_rows()).min(n)] {
+        let next_end = (rows.end + draw::page_rows()).min(n);
+
+        self.thumb_tick += 1;
+        let tick = self.thumb_tick;
+        for hit in &self.st.hits[rows.start..next_end] {
+            if let Some(t) = self.st.thumbs.get_mut(&hit.path) {
+                t.last_used = tick;
+            }
+        }
+        self.evict_old_thumbs();
+
+        for hit in &self.st.hits[rows.end..next_end] {
+            if matches!(hit.kind, Kind::Image | Kind::Video)
+                && self.thumbs_asked.insert(hit.path.clone())
+            {
+                let _ = self.thumb_jobs.send((hit.path.clone(), hit.kind));
+            }
+        }
+        for hit in self.st.hits[rows.start..rows.end].iter().rev() {
             if matches!(hit.kind, Kind::Image | Kind::Video)
                 && self.thumbs_asked.insert(hit.path.clone())
             {
@@ -566,7 +784,7 @@ impl App {
         self.set_filter(all[(at + delta).rem_euclid(all.len() as isize) as usize]);
     }
 
-    /// Points the preview at the selected hit and loads its image or text off the UI thread.
+    /// Points the preview at the selected hit and loads its image, text and metadata off the UI thread.
     fn refresh_preview(&mut self) {
         let Some(hit) = self.selected() else {
             self.st.preview = None;
@@ -574,36 +792,80 @@ impl App {
         };
         if self.st.preview.as_ref().is_some_and(|p| p.path == hit.path) {
             // A later search pass can find a better chunk of the same file.
+            let chunk_id = hit.chunk_id;
+            let file_id = hit.file_id;
+            let kind = hit.kind;
+            let path = hit.path.clone();
             let text = hit.preview.clone();
-            if let (Some(pv), Some(text)) = (self.st.preview.as_mut(), text) {
-                if pv.tex.is_none() && pv.text.as_ref() != Some(&text) {
-                    pv.text = Some(text);
-                    self.st.preview_scroll = 0.0;
-                    self.redraw();
+            if let Some(pv) = self.st.preview.as_mut() {
+                if let Some(text) = text {
+                    if pv.tex.is_none() && pv.text.as_ref() != Some(&text) {
+                        pv.text = Some(text);
+                        pv.text_height = None;
+                        pv.chunk_id = chunk_id;
+                        self.st.preview_scroll = 0.0;
+                        self.redraw();
+                    }
+                } else if pv.tex.is_none()
+                    && chunk_id.is_some()
+                    && pv.chunk_id != chunk_id
+                    && !matches!(kind, Kind::Image | Kind::Video)
+                {
+                    pv.chunk_id = chunk_id;
+                    let _ = self.previews.send(PreviewJob {
+                        path,
+                        kind,
+                        file_id,
+                        chunk_id,
+                        want_text: true,
+                    });
                 }
             }
             return;
         }
-        let (path, kind) = (hit.path.clone(), hit.kind);
+        let (path, kind, file_id, chunk_id, modified) = (
+            hit.path.clone(),
+            hit.kind,
+            hit.file_id,
+            hit.chunk_id,
+            hit.modified,
+        );
         let text = hit
             .preview
             .clone()
             .filter(|_| !matches!(kind, Kind::Image | Kind::Video));
+        // Reuse an already-uploaded row thumbnail as an instant placeholder while full preview loads.
+        let (placeholder_tex, placeholder_dims) = if matches!(kind, Kind::Image | Kind::Video) {
+            self.st
+                .thumbs
+                .get(&path)
+                .map_or((None, (0, 0)), |t| (Some(t.tex.clone()), t.dims))
+        } else {
+            (None, (0, 0))
+        };
         self.st.preview_scroll = 0.0;
         self.redraw();
-        let want_text =
-            text.is_none() && matches!(kind, Kind::Text | Kind::Code | Kind::Data | Kind::Other);
-        let loads = want_text || matches!(kind, Kind::Image | Kind::Video);
+        let want_text = text.is_none()
+            && matches!(
+                kind,
+                Kind::Text | Kind::Code | Kind::Data | Kind::Pdf | Kind::Other
+            );
         self.st.preview = Some(Preview {
             path: path.clone(),
-            tex: None,
-            dims: (0, 0),
+            tex: placeholder_tex,
+            dims: placeholder_dims,
             text,
-            meta: meta_line(&path),
+            meta: quick_meta(modified),
+            chunk_id,
+            text_height: None,
         });
-        if loads {
-            let _ = self.previews.send((path, kind, want_text));
-        }
+        let _ = self.previews.send(PreviewJob {
+            path,
+            kind,
+            file_id,
+            chunk_id,
+            want_text,
+        });
     }
 
     fn open_file(&mut self) {
@@ -644,39 +906,55 @@ impl App {
     }
 
     /// Copies an image as image data, and any other file as a file link that file managers
-    /// and chat apps paste as the file itself.
+    /// and chat apps paste as the file itself. Disk reads run off the UI thread.
     fn copy_file(&mut self) {
         let Some(hit) = self.selected() else {
             return;
         };
-        let ext = hit
-            .path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let mime = match ext.as_str() {
-            "png" => Some("image/png"),
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "webp" => Some("image/webp"),
-            "gif" => Some("image/gif"),
-            _ => None,
-        };
-        let small = std::fs::metadata(&hit.path).is_ok_and(|m| m.len() <= MAX_COPY_BYTES);
-        let image = mime
-            .filter(|_| hit.kind == Kind::Image && small)
-            .and_then(|m| Some((m, std::fs::read(&hit.path).ok()?)));
-        let (mime, data, msg) = match image {
-            Some((m, bytes)) => (m, bytes, "Copied the image"),
-            None => (
-                "text/uri-list",
-                format!("{}\r\n", thumbs::uri(&hit.path)).into_bytes(),
-                "Copied the file",
-            ),
-        };
-        let mut cmd = Command::new("wl-copy");
-        cmd.args(["--type", mime]);
-        spawn_command(cmd, Some(data), self.wake.clone());
-        self.notice(msg);
+        let path = hit.path.clone();
+        let kind = hit.kind;
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let mime = match ext.as_str() {
+                "png" => Some("image/png"),
+                "jpg" | "jpeg" => Some("image/jpeg"),
+                "webp" => Some("image/webp"),
+                "gif" => Some("image/gif"),
+                _ => None,
+            };
+            let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_COPY_BYTES);
+            let image = mime
+                .filter(|_| kind == Kind::Image && small)
+                .and_then(|m| Some((m, std::fs::read(&path).ok()?)));
+            let (mime, data, msg) = match image {
+                Some((m, bytes)) => (m, bytes, "Copied the image"),
+                None => (
+                    "text/uri-list",
+                    format!("{}\r\n", thumbs::uri(&path)).into_bytes(),
+                    "Copied the file",
+                ),
+            };
+            let mut cmd = Command::new("wl-copy");
+            cmd.args(["--type", mime]);
+            cmd.env_remove("LD_LIBRARY_PATH");
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .stdin(Stdio::piped());
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    if let Some(mut pipe) = child.stdin.take() {
+                        let _ = pipe.write_all(&data);
+                    }
+                    wake.send(Msg::Notice(msg.to_string()));
+                    let _ = child.wait();
+                }
+                Err(e) => wake.send(Msg::Error(format!("wl-copy: {e}"))),
+            }
+        });
     }
 
     fn paste(&self) {
@@ -698,7 +976,7 @@ impl App {
                 let decoded =
                     out(&["--type", ty]).and_then(|o| image::load_from_memory(&o.stdout).ok());
                 if let Some(img) = decoded {
-                    return wake.send(Msg::PastedImage(img.to_rgb8()));
+                    return wake.send(Msg::PastedImage(img.into_rgb8()));
                 }
             }
             match out(&["--no-newline"]) {
@@ -726,7 +1004,7 @@ impl App {
             let audio = r.finish();
             // Under 0.2 s is a stray key press.
             if audio.len() >= 3200 {
-                self.st.audio = Some(audio);
+                self.st.audio = Some(Arc::new(audio));
                 self.search();
             }
             self.redraw();
@@ -740,7 +1018,7 @@ impl App {
                     self.close(false);
                 } else {
                     self.open_window(el);
-                    if self.open.is_some() {
+                    if self.open.is_some() && self.has_query() {
                         self.search();
                     }
                 }
@@ -783,8 +1061,10 @@ impl App {
                 self.refresh_preview();
             }
             UiEvent::Status(s) => {
-                self.st.status = s;
-                self.redraw();
+                if self.st.status != s {
+                    self.st.status = s;
+                    self.redraw();
+                }
             }
             UiEvent::ImageChip(img) => {
                 self.open_window(el);
@@ -808,16 +1088,23 @@ impl App {
                 }
                 if l.text.is_some() {
                     pv.text = l.text;
+                    pv.text_height = None;
+                }
+                if let Some(meta) = l.meta {
+                    pv.meta = meta;
                 }
                 self.redraw();
             }
             Msg::Thumb(path, img) => {
                 if let (Some(img), Some(g)) = (img, &self.gfx) {
+                    self.thumb_tick += 1;
                     let thumb = Thumb {
                         tex: g.upload(&img),
                         dims: img.dimensions(),
+                        last_used: self.thumb_tick,
                     };
                     self.st.thumbs.insert(path, thumb);
+                    self.evict_old_thumbs();
                     self.redraw();
                 }
             }
@@ -831,6 +1118,7 @@ impl App {
                     self.search();
                 }
             }
+            Msg::Notice(msg) => self.notice(&msg),
             Msg::Error(e) => self.fail(e),
         }
     }
@@ -1239,25 +1527,41 @@ impl ApplicationHandler for App {
         if self.rec.as_ref().is_some_and(Recorder::full) {
             self.stop_recording();
         }
-        let expired = |m: &Option<(String, Instant)>, secs| {
-            m.as_ref()
-                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(secs))
-        };
-        if expired(&self.st.error, ERROR_SECS) {
+        let now = Instant::now();
+        if self
+            .st
+            .error
+            .as_ref()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= Duration::from_secs(ERROR_SECS))
+        {
             self.st.error = None;
             self.redraw();
         }
-        if expired(&self.st.notice, NOTICE_SECS) {
+        if self
+            .st
+            .notice
+            .as_ref()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= Duration::from_secs(NOTICE_SECS))
+        {
             self.st.notice = None;
             self.redraw();
         }
-        // The recording level bar moves, so it redraws. A message only needs a timer to expire.
-        let timed = self.st.error.is_some() || self.st.notice.is_some();
-        if self.open.is_some() && (self.rec.is_some() || timed) {
-            if self.rec.is_some() {
-                self.redraw();
-            }
+        if self.open.is_some() && self.rec.is_some() {
+            self.redraw();
             el.set_control_flow(ControlFlow::wait_duration(Duration::from_millis(50)));
+        } else if self.open.is_some() {
+            let mut next_expiry: Option<Instant> = None;
+            if let Some((_, at)) = &self.st.error {
+                next_expiry = Some(*at + Duration::from_secs(ERROR_SECS));
+            }
+            if let Some((_, at)) = &self.st.notice {
+                let t = *at + Duration::from_secs(NOTICE_SECS);
+                next_expiry = Some(next_expiry.map_or(t, |cur| cur.min(t)));
+            }
+            match next_expiry {
+                Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+                None => el.set_control_flow(ControlFlow::Wait),
+            }
         } else {
             el.set_control_flow(ControlFlow::Wait);
         }

@@ -35,3 +35,14 @@ pub fn socket_path() -> anyhow::Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR is not set"))?;
     Ok(PathBuf::from(dir).join("mmsearch.sock"))
 }
+
+/// Returns free heap pages to the OS after large transient allocations drop.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        malloc_trim(0);
+    }
+}

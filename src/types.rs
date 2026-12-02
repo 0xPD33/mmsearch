@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -101,10 +102,15 @@ pub struct Hit {
     /// The file's modification time, in Unix seconds.
     #[serde(default)]
     pub modified: Option<i64>,
+    /// Store identifiers for lazy preview lookup in the overlay; omitted from JSON output.
+    #[serde(skip)]
+    pub file_id: Option<i64>,
+    #[serde(skip)]
+    pub chunk_id: Option<i64>,
 }
 
 /// The daemon state that `mmsearch status` and the overlay status line show.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub indexed: usize,
     pub total: usize,

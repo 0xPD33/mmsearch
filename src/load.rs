@@ -1,6 +1,6 @@
 //! System load and AC power, for the backlog gate.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const SAMPLE: Duration = Duration::from_secs(2);
@@ -14,17 +14,71 @@ const MAX_GPU: u32 = 33;
 /// Available memory, in percent of the total.
 const MIN_MEM: u64 = 15;
 
-/// Starts a sampler thread. The value is the reason the backlog must wait, or `None`.
-pub fn watch() -> Arc<Mutex<Option<&'static str>>> {
-    let busy = Arc::new(Mutex::new(None));
-    let out = busy.clone();
+struct Shared {
+    reason: Option<&'static str>,
+    active: bool,
+}
+
+/// Handle to the load sampler. While inactive (indexer idle), polling and `nvidia-smi` pause.
+pub struct LoadGate {
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+}
+
+impl LoadGate {
+    pub fn reason(&self) -> Option<&'static str> {
+        self.shared.0.lock().unwrap().reason
+    }
+
+    pub fn set_active(&self, active: bool) {
+        let (m, cv) = &*self.shared;
+        let mut s = m.lock().unwrap();
+        if s.active != active {
+            s.active = active;
+            if active {
+                cv.notify_one();
+            }
+        }
+    }
+}
+
+/// Starts a sampler thread. Sampling runs only while [`LoadGate::set_active`] is true.
+pub fn watch() -> LoadGate {
+    let shared = Arc::new((
+        Mutex::new(Shared {
+            reason: None,
+            active: false,
+        }),
+        Condvar::new(),
+    ));
+    let bg = shared.clone();
     std::thread::Builder::new()
         .name("load".into())
         .spawn(move || {
+            let (m, cv) = &*bg;
             let mut cpu = CpuSample::now();
             let mut last: Option<(&'static str, Instant)> = None;
+            let mut was_idle = true;
             loop {
+                {
+                    let mut s = m.lock().unwrap();
+                    while !s.active {
+                        if last.as_ref().is_some_and(|(_, t)| t.elapsed() >= HOLD) {
+                            last = None;
+                            s.reason = None;
+                        }
+                        was_idle = true;
+                        s = cv.wait(s).unwrap();
+                    }
+                }
+                if was_idle {
+                    // Refresh baseline after an idle stretch so CPU delta covers only recent load.
+                    cpu = CpuSample::now();
+                    was_idle = false;
+                }
                 std::thread::sleep(SAMPLE);
+                if !m.lock().unwrap().active {
+                    continue;
+                }
                 let next = CpuSample::now();
                 let reason = if !on_ac_power() {
                     Some("battery")
@@ -41,11 +95,12 @@ pub fn watch() -> Arc<Mutex<Option<&'static str>>> {
                 if let Some(r) = reason {
                     last = Some((r, Instant::now()));
                 }
-                *out.lock().unwrap() = last.filter(|(_, t)| t.elapsed() < HOLD).map(|(r, _)| r);
+                let held = last.filter(|(_, t)| t.elapsed() < HOLD).map(|(r, _)| r);
+                m.lock().unwrap().reason = held;
             }
         })
         .expect("spawn load thread");
-    busy
+    LoadGate { shared }
 }
 
 /// Jiffies of the whole machine and of this process with its reaped children (ffmpeg).
@@ -58,29 +113,35 @@ struct CpuSample {
 impl CpuSample {
     fn now() -> CpuSample {
         let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-        let f: Vec<u64> = stat
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        // user nice system idle iowait irq softirq steal
-        let total = f.iter().take(8).sum();
-        let idle = f.get(3).copied().unwrap_or(0) + f.get(4).copied().unwrap_or(0);
+        let mut total = 0u64;
+        let mut idle = 0u64;
+        if let Some(line) = stat.lines().next() {
+            for (i, val) in line
+                .split_whitespace()
+                .skip(1)
+                .take(8)
+                .filter_map(|v| v.parse::<u64>().ok())
+                .enumerate()
+            {
+                // user nice system idle iowait irq softirq steal
+                total += val;
+                if i == 3 || i == 4 {
+                    idle += val;
+                }
+            }
+        }
         // The comm field can hold spaces; the fields after it start past the last ')'.
         let own = std::fs::read_to_string("/proc/self/stat")
             .ok()
             .and_then(|s| {
-                let rest = s.rsplit_once(')')?.1.to_string();
-                let v: Vec<u64> = rest
-                    .split_whitespace()
-                    .skip(11)
-                    .take(4)
-                    .filter_map(|x| x.parse().ok())
-                    .collect();
-                Some(v.iter().sum())
+                let rest = s.rsplit_once(')')?.1;
+                Some(
+                    rest.split_whitespace()
+                        .skip(11)
+                        .take(4)
+                        .filter_map(|x| x.parse::<u64>().ok())
+                        .sum(),
+                )
             })
             .unwrap_or(0);
         CpuSample { total, idle, own }
@@ -96,15 +157,18 @@ impl CpuSample {
 
 fn mem_available_pct() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let field = |name: &str| -> Option<u64> {
-        info.lines()
-            .find(|l| l.starts_with(name))?
-            .split_whitespace()
-            .nth(1)?
-            .parse()
-            .ok()
-    };
-    Some(field("MemAvailable:")? * 100 / field("MemTotal:")?.max(1))
+    let (mut total, mut avail) = (None, None);
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest.split_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+        if total.is_some() && avail.is_some() {
+            break;
+        }
+    }
+    Some(avail? * 100 / total?.max(1))
 }
 
 /// Compositors: their SM share rises while the daemon embeds, so counting them makes the
@@ -130,18 +194,27 @@ fn gpu_others_pct() -> Option<u32> {
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    let me = std::process::id().to_string();
-    let mut per_gpu: std::collections::HashMap<String, u32> = Default::default();
+    let me = std::process::id();
+    let mut per_gpu: std::collections::HashMap<u32, u32> = Default::default();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if line.starts_with('#')
-            || cols.len() < 4
-            || cols[1] == me
-            || cols.last().is_some_and(|c| COMPOSITORS.contains(c))
-        {
+        if line.starts_with('#') {
             continue;
         }
-        *per_gpu.entry(cols[0].to_string()).or_default() += cols[3].parse().unwrap_or(0);
+        let mut it = line.split_whitespace();
+        let (Some(gpu_s), Some(pid_s), Some(_ty), Some(sm_s)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        if pid_s.parse::<u32>().ok() == Some(me) {
+            continue;
+        }
+        let cmd = it.last().unwrap_or("");
+        if COMPOSITORS.contains(&cmd) {
+            continue;
+        }
+        let gpu = gpu_s.parse::<u32>().unwrap_or(0);
+        *per_gpu.entry(gpu).or_default() += sm_s.parse::<u32>().unwrap_or(0);
     }
     per_gpu.into_values().max().or(Some(0))
 }
@@ -154,17 +227,19 @@ fn on_ac_power() -> bool {
     };
     let mut battery = false;
     for supply in dir.flatten() {
-        let read = |f: &str| {
-            std::fs::read_to_string(supply.path().join(f))
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        };
-        if read("scope") == "Device" {
+        let base = supply.path();
+        if std::fs::read_to_string(base.join("scope")).is_ok_and(|s| s.trim() == "Device") {
             continue;
         }
-        match read("type").as_str() {
-            "Mains" | "USB" | "Wireless" if read("online") == "1" => return true,
+        let Ok(kind) = std::fs::read_to_string(base.join("type")) else {
+            continue;
+        };
+        match kind.trim() {
+            "Mains" | "USB" | "Wireless" => {
+                if std::fs::read_to_string(base.join("online")).is_ok_and(|s| s.trim() == "1") {
+                    return true;
+                }
+            }
             "Battery" => battery = true,
             _ => {}
         }

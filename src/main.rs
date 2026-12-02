@@ -112,14 +112,41 @@ fn main() -> Result<()> {
             db,
             limit,
             json,
-        } => query(
-            text,
-            image,
-            audio,
-            db.unwrap_or_else(config::db_path),
-            limit,
-            json,
-        ),
+        } => {
+            if db.is_none() {
+                let abs = |p: Option<PathBuf>| -> Result<Option<PathBuf>> {
+                    p.map(|p| {
+                        Ok(if p.is_absolute() {
+                            p
+                        } else {
+                            std::env::current_dir()?.join(p)
+                        })
+                    })
+                    .transpose()
+                };
+                let req = ipc::Request::Query {
+                    text: text.clone(),
+                    image: abs(image.clone())?,
+                    audio: abs(audio.clone())?,
+                    limit,
+                };
+                if let Some(v) = ipc::try_send(&req)? {
+                    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                        bail!("{err}");
+                    }
+                    let hits: Vec<types::Hit> = serde_json::from_value(v["hits"].clone())?;
+                    return print_hits(&hits, json);
+                }
+            }
+            query(
+                text,
+                image,
+                audio,
+                db.unwrap_or_else(config::db_path),
+                limit,
+                json,
+            )
+        }
         Cmd::Index { root, db } => {
             let embed = start_embedder()?;
             index::run_once(&root, &db.unwrap_or_else(config::db_path), &embed)
@@ -180,11 +207,14 @@ fn query(
         Some(embed.embed(worker::Priority::Query, prompt, media)?)
     };
     let hits = searcher.full(&text, vector.as_deref(), types::Filter::All, limit)?;
+    print_hits(&hits, json)
+}
 
+fn print_hits(hits: &[types::Hit], json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
+        println!("{}", serde_json::to_string_pretty(hits)?);
     } else {
-        for h in &hits {
+        for h in hits {
             println!(
                 "{:.4}  {:<6}  {}",
                 h.score,

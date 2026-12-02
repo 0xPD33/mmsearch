@@ -27,19 +27,19 @@ One crate builds one binary, `mmsearch`.
 | `mmsearch daemon` | Runs the indexer, the store, search and the overlay. |
 | `mmsearch toggle` | Opens or closes the overlay. |
 | `mmsearch status [--json]` | Shows index progress and model state. |
-| `mmsearch query <text> [--image f] [--audio f] [--json]` | Searches without the overlay. |
+| `mmsearch query <text> [--image f] [--audio f] [--json]` | Searches without the overlay. Uses the running daemon over IPC unless `--db` is set; falls back to standalone mode when no daemon runs. |
 | `mmsearch index --root <dir> --db <file>` | Indexes one directory once, with no load gate. |
 | `mmsearch embed [--prompt p] [--media f]...` | Prints the vector of one input as JSON. |
 
-The subcommands talk to the daemon over `$XDG_RUNTIME_DIR/mmsearch.sock` with newline-delimited JSON. Without `XDG_RUNTIME_DIR`, IPC fails, because a socket in `/tmp` would let other users reach the daemon. The daemon binds the socket before anything else, so a second daemon stops at once. Each side waits at most a few seconds for a line of at most 4 KB, so a silent client cannot block `toggle`. A systemd user unit starts the daemon with `Restart=on-failure`, only when `WAYLAND_DISPLAY` is set. The compositor binds `Mod+Space` to `mmsearch toggle`.
+The subcommands talk to the daemon over `$XDG_RUNTIME_DIR/mmsearch.sock` with newline-delimited JSON. Without `XDG_RUNTIME_DIR`, IPC fails, because a socket in `/tmp` would let other users reach the daemon. The daemon binds the socket before anything else, so a second daemon stops at once. The server reads each request line up to 4 KB with a 1-second timeout and handles each connection on its own thread, so a silent client or slow query cannot block `toggle`. A systemd user unit starts the daemon with `Restart=on-failure`, only when `WAYLAND_DISPLAY` is set. The compositor binds `Mod+Space` to `mmsearch toggle`.
 
 The daemon has these threads:
 
 - **main:** the winit event loop and the overlay. It uses the SergioRibera winit fork for layer-shell, wgpu and glyphon.
 - **embedder:** one OS thread owns the llama.cpp model and the mtmd context. It takes jobs from a priority queue in this order: query, live change, backlog.
 - **indexer:** the walker, the inotify watcher and the content extractors.
-- **search:** answers overlay queries: the fast matchers at once, the semantic matcher after the typing pause.
-- **ipc**, **load** and **status:** one plain thread each. The daemon uses no async runtime.
+- **search** and **semantic:** answer overlay queries. `search` runs the fast matchers and hands debounced queries to `semantic`, so model loads and embeddings never stall typing.
+- **ipc**, **load** and **status:** one plain thread each. The daemon uses no async runtime. `status` wakes the overlay only when status fields change.
 
 Other threads reach the overlay through `UiSender`: a channel plus `EventLoopProxy::wake_up()`. The winit fork has no typed user events.
 
@@ -62,7 +62,7 @@ inotify create, modify and remove events go to the live queue after a 2-second d
 
 The embedder gets at most 16 text chunks per job, so a query waits for one job, not for a whole big file.
 
-The backlog runs all the time, so new media becomes searchable without a wait for an idle session. A sampler thread checks the load every 2 seconds and closes the gate when one of these conditions is true:
+The backlog runs all the time, so new media becomes searchable without a wait for an idle session. A sampler thread checks the load every 2 seconds while the indexer has work, and pauses polling when the indexer is idle. It closes the gate when one of these conditions is true:
 
 - The machine is on battery, from `/sys/class/power_supply`. A `Mains`, `USB` or `Wireless` supply that is online counts as external power, and so does a machine with no system battery. Device batteries, such as the battery of a wireless mouse, do not count.
 - Available memory is below 15% of the total, from `/proc/meminfo`.
@@ -87,7 +87,7 @@ Each file kind has one extractor:
 
 Code has one vector per file. With a vector per chunk, code gave 1.2M of the 1.34M vectors in one developer's home: most of the index, of the RAM and of the first-index GPU time, and close to the limit of the vector search. Names and strings in code match better by keyword. The vector of the first chunk covers the path (from the document title), the imports and the module comment, so a meaning query can still find the file.
 
-The embedder packs text chunks of one file into one `llama_process` call, up to 1024 tokens per call. Packed sequences still pay attention over the whole batch, so a bigger pack is slower: on an RTX 5060 Ti, 1024 tokens gave about 51 chunks per second and 8192 tokens gave about 30. Each media item gets its own call. Images index at about 5.5 files per second.
+The embedder runs one sequence per `llama_process` call (reusing one `llama_batch_ext`), because bidirectional attention scales as O(N²) and packing multiple sequences into one call raises both compute time and host scratch RAM. The backlog still groups up to 8 text, code or data files into one SQLite transaction and vector lock. Images index at about 5.5 files per second.
 
 If an extractor fails, the database stores the error with the file's mtime. The indexer does not try that file again until its mtime changes. An embedding error can be temporary, for example VRAM pressure from a game, so the database stores it with a zero mtime, and the next start tries the file again. Each subprocess has a 60-second timeout, and ffmpeg and ffprobe may read local files and pipes only (`-protocol_whitelist file,pipe`).
 
@@ -95,38 +95,39 @@ Before the indexer embeds a file, it writes the path to `index.inflight` beside 
 
 ## Storage
 
-One SQLite database at `~/.local/share/mmsearch/index.db`, in WAL mode, through `rusqlite` with the bundled SQLite. The bundled build includes FTS5. The index holds extracted document text, so the data directory has mode 0700 and the database file has mode 0600.
+One SQLite database at `~/.local/share/mmsearch/index.db`, in WAL mode with incremental auto-vacuum, through `rusqlite` with the bundled SQLite. The bundled build includes FTS5. The index holds extracted document text, so the data directory has mode 0700 and the database file has mode 0600.
 
 | Table | Columns |
 |---|---|
-| `meta` | key, value. Holds the model id and the schema version. |
+| `meta` | key, value. Holds the model id and the schema version (currently 3). |
 | `files` | id, path, kind, mtime, size, error. |
-| `chunks` | id, file_id, ord, text (can be null), vec (can be null). |
+| `chunks` | id, file_id, ord, text (can be null). Indexed on `(file_id, ord)`. |
+| `vectors` | chunk_id, file_id, vec (768d f16 blob). Indexed on `file_id`. |
 | `fts` | FTS5 over `chunks.text`, with prefix indexes for 2 and 3 characters. |
 
-Text chunks have both `text` and `vec`. Images, audio and video have only `vec`.
+Storing vectors in a separate `vectors` table lets startup read only the vector B-tree instead of scanning gigabytes of chunk text. Text chunks have rows in `chunks` and `vectors`. Images, audio and video have a `chunks` row with null `text` and a matching row in `vectors`.
 
-If the model id or the schema version changes, the daemon and `mmsearch index` delete the index and build it again. Path matching keeps working during the rebuild; it reads only the stored kind of each hit. `Store::open` refuses a database that has tables but no `meta` table, so a wrong `--db` path never destroys another file. `mmsearch query` opens the index read-only and fails if the model or schema differs.
+Schema 2 databases migrate to schema 3 in place without re-indexing (moving vectors out of `chunks`, pruning legacy `ord > 0` code vectors, enabling incremental auto-vacuum, and compacting once with `VACUUM`). After deletes in reconcile or directory removal, the indexer runs `PRAGMA incremental_vacuum(4096)` to return freed pages. If the model id or an unsupported schema version differs, the daemon and `mmsearch index` delete the index and build it again. Path matching keeps working during a rebuild; it reads only the stored kind of each hit. `Store::open` refuses a database that has tables but no `meta` table, so a wrong `--db` path never destroys another file. `mmsearch query` opens the index read-only in standalone mode and fails if the model or schema differs.
 
-The database stores each vector at the full 768d in f16. At load, the daemon cuts each vector to its first 512 values, normalizes it, and keeps it in one contiguous matrix in RAM. Matryoshka training makes this cut valid. Because the database keeps all 768 values, a change of dimension needs no new embeddings. At 512d, multimodal quality is about 1% lower than at 768d. At 256d, it is about 5% lower.
+The database stores each vector at the full 768d in f16. At load, the daemon cuts each vector to its first 512 values, normalizes it, and quantizes it to symmetric per-vector int8 (512 bytes plus scale) in one contiguous matrix in RAM. Matryoshka training makes the 512d cut valid, and int8 halves RAM and memory bandwidth with negligible score drift. Because the database keeps all 768 f16 values, a change of dimension or quantization needs no new embeddings. At 512d, multimodal quality is about 1% lower than at 768d. At 256d, it is about 5% lower.
 
-The vector search is a brute-force dot product across 4 threads. Its limit is about 2M vectors. Above that, an HNSW index (`usearch`) is necessary.
+The vector search is a filter-aware brute-force SIMD dot product (AVX-512 VNNI, AVX2, or scalar) across a persistent 8-thread pool. Its limit is about 2M vectors. Above that, an HNSW index (`usearch`) is necessary.
 
 ## Search
 
 Each keystroke runs three matchers:
 
-1. **Path:** `nucleo` matches the query against the path list and returns the top 200.
-2. **Keyword:** FTS5 with BM25 returns the top 200. Each word of the query is quoted, so typed input cannot break the FTS query syntax. A word of 2 or more characters is a prefix term. A one-character word matches whole tokens only, because a one-character prefix scans most of the index.
-3. **Meaning:** after a 150 ms pause in typing, the embedder embeds the query prompt. The matrix scan returns the top 200.
+1. **Path:** `nucleo` (capped to 4–12 worker threads) matches the query against the path list and returns the top 200.
+2. **Keyword:** FTS5 with BM25 returns the top 200. Each word of the query is quoted, so typed input cannot break the FTS query syntax. Only the last incomplete word with 3 or more characters is a prefix term; completed words and 1- or 2-character words match whole tokens so broad prefixes cannot stall search over millions of chunks. A newer keystroke interrupts an in-flight FTS5 query.
+3. **Meaning:** after a 150 ms pause measured from the keystroke time, the `semantic` thread embeds the query prompt and scans the vector matrix for the top 200 matching the active filter.
 
-Each list collapses to the best rank per file before the merge, so one long file cannot fill the results. Reciprocal Rank Fusion merges the lists: score = Σ 1 / (60 + rank). A file in several lists goes to the top. The filter chips remove kinds before the merge. The overlay gets all merged files, at most 600; building them takes about 5 ms.
+Each list collapses to the best rank per file before the merge, so one long file cannot fill the results. Reciprocal Rank Fusion merges the lists: score = Σ 1 / (60 + rank). A file in several lists goes to the top. The filter chips remove kinds before the merge. The overlay gets all merged files, at most 600, and loads full preview text lazily for the selected row.
 
-The daemon answers a keystroke in three passes, and each pass sends a full list:
+The daemon answers a keystroke in three passes, reusing earlier matcher lists instead of running them again:
 
-1. **Paths only**, in about 15 ms.
-2. **Paths and keywords.** FTS5 ranks every prefix match before it keeps the top 200, so this pass takes 0.1 to 0.5 s over about 2M chunks. If a newer keystroke is already waiting, the daemon skips this pass.
-3. **All three matchers**, after the typing pause.
+1. **Paths only**, in a few milliseconds.
+2. **Paths and keywords.** If a newer keystroke arrives, the daemon interrupts FTS5 and skips this pass.
+3. **All three matchers**, after the typing pause, without blocking new keystrokes.
 
 Before the user moves the selection, each new list selects its top result. After a move, the selected file keeps its place on screen while the list reorders around it.
 
@@ -168,9 +169,9 @@ The mouse can do everything the keys do:
 
 Each result row shows a thumbnail for an image or a video, else a colored file-type badge, the file name, the parent path relative to `~`, and the modification age ("5 min", "3 d", then a date). A text hit also shows one snippet line: the first line of the best chunk that contains a query word. Each query word of 2 or more characters gets a marker in that line.
 
-A worker thread loads row thumbnails for the visible rows and one page ahead, newest request first, from the freedesktop cache; for an image that is not indexed yet, it makes the thumbnail. Up to 1500 row thumbnails of 96 px stay on the GPU. Images in the scene carry a scissor rect, so a half-visible row cannot draw over the filter chips.
+A worker thread loads row thumbnails for the visible rows first and one page ahead, from the freedesktop cache; for an image that is not indexed yet, it makes the thumbnail and downscales from that 256 px image. Up to 256 row thumbnails of 96 px stay on the GPU in an LRU cache. Closing the overlay frees the preview, image chip, audio buffer and hit list at once. Images in the scene carry a scissor rect, so a half-visible row cannot draw over the filter chips.
 
-The indexer writes a thumbnail for each image and video to the freedesktop cache in `~/.cache/thumbnails`, which file managers share. It uses the GLib URI escaping for the file name hash, and modes 0600 and 0700, as the spec asks. The preview pane uses the cached poster frame for a video. One preview worker decodes previews and skips to the newest request. For a photo, it sends the cached 256 px thumbnail first, and it skips the full decode if the selection moves on. An image chip is scaled to a 1536 px long edge when it is attached. Apps that Enter opens do not inherit the wrapper's `LD_LIBRARY_PATH`.
+The indexer writes a thumbnail for each image and video to the freedesktop cache in `~/.cache/thumbnails`, which file managers share. It uses the GLib URI escaping for the file name hash, and modes 0600 and 0700, as the spec asks. The preview pane uses the cached poster frame for a video. One preview worker decodes previews off the UI thread, caches the 16 most recent decoded photos, reads file metadata and matched SQLite text chunks lazily, and skips to the newest request. For a photo, it shows any cached row or 256 px thumbnail first, and skips the full decode if the selection moves on. An image chip is scaled to a 1536 px long edge when it is attached. Apps that Enter opens do not inherit the wrapper's `LD_LIBRARY_PATH`.
 
 | Kind | Preview |
 |---|---|

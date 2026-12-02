@@ -5,10 +5,10 @@ use crate::embed::{self, Media, MODEL_ID};
 use crate::index::{self, Progress};
 use crate::ipc::{self, Request};
 use crate::paths::PathList;
-use crate::search::Searcher;
+use crate::search::{MatchItem, Materialize, Searcher};
 use crate::store::Store;
-use crate::types::Status;
-use crate::ui::{self, UiEvent, UiRequest, UiSender};
+use crate::types::{Filter, Status};
+use crate::ui::{self, UiEvent, UiHandles, UiRequest, UiSender};
 use crate::worker::{EmbedService, Priority};
 use crate::{capture, model};
 use anyhow::Result;
@@ -16,8 +16,9 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// All merged results: three lists of `PER_LIST` give at most 600 files. The overlay draws
@@ -25,6 +26,16 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 600;
 /// The typing pause before the semantic matcher runs.
 const DEBOUNCE: Duration = Duration::from_millis(150);
+
+struct SemanticJob {
+    id: u64,
+    text: String,
+    image: Option<Arc<image::RgbImage>>,
+    audio: Option<Arc<Vec<f32>>>,
+    filter: Filter,
+    path_hits: Vec<MatchItem>,
+    kw_hits: Vec<MatchItem>,
+}
 
 pub fn run() -> Result<()> {
     // Bind first: a second daemon stops here, before it walks $HOME or loads a model.
@@ -52,7 +63,15 @@ pub fn run() -> Result<()> {
     let paths = PathList::new();
     paths.refresh(&root);
     let indexer = index::spawn(root.clone(), db.clone(), embed.clone(), vectors.clone())?;
-    let searcher = Searcher::new(&db, vectors, paths.clone())?;
+    let searcher = Searcher::new(&db, vectors.clone(), paths.clone())?;
+    let semantic_searcher = Searcher::new_light(&db, vectors.clone(), paths.clone())?;
+    let cli_searcher = Arc::new(Searcher::new_light(&db, vectors, paths.clone())?);
+    let latest_search = Arc::new(AtomicU64::new(0));
+    let handles = UiHandles {
+        db: db.clone(),
+        latest_search: latest_search.clone(),
+        sql_interrupt: searcher.interrupt_handle(),
+    };
 
     let status = {
         let (progress, embed) = (indexer.progress.clone(), embed.clone());
@@ -60,32 +79,86 @@ pub fn run() -> Result<()> {
     };
     let (req_tx, req_rx) = mpsc::channel();
 
-    ui::run(req_tx, move |proxy| {
+    ui::run(req_tx, handles, move |proxy| {
         let ipc_proxy = proxy.clone();
         let ipc_status = status.clone();
+        let ipc_searcher = cli_searcher.clone();
+        let ipc_embed = embed.clone();
         let served = ipc::serve(listener, move |req| match req {
             Request::Toggle => {
                 let _ = ipc_proxy.send(UiEvent::Toggle);
                 json!({ "ok": true })
             }
             Request::Status => serde_json::to_value(ipc_status()).unwrap(),
+            Request::Query {
+                text,
+                image,
+                audio,
+                limit,
+            } => match handle_cli_query(&ipc_searcher, &ipc_embed, &text, image, audio, limit) {
+                Ok(hits) => json!({ "hits": hits }),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            },
         });
         if let Err(e) = served {
             tracing::error!("IPC: {e:#}");
             let _ = proxy.send(UiEvent::Error(format!("IPC: {e}")));
         }
 
+        // Only wake the UI thread when status fields actually change.
         let status_proxy = proxy.clone();
-        std::thread::spawn(move || loop {
-            if !status_proxy.send(UiEvent::Status(status())) {
-                return;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        });
+        std::thread::Builder::new()
+            .name("status".into())
+            .spawn(move || {
+                let mut last: Option<Status> = None;
+                loop {
+                    let cur = status();
+                    if last.as_ref() != Some(&cur) {
+                        last = Some(cur.clone());
+                        if !status_proxy.send(UiEvent::Status(cur)) {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
+            .unwrap();
+
+        let sem_slot: Arc<(Mutex<Option<SemanticJob>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let sem_slot = sem_slot.clone();
+            let sem_proxy = proxy.clone();
+            let sem_embed = embed.clone();
+            let sem_latest = latest_search.clone();
+            std::thread::Builder::new()
+                .name("semantic".into())
+                .spawn(move || {
+                    semantic_loop(
+                        sem_slot,
+                        sem_proxy,
+                        semantic_searcher,
+                        sem_embed,
+                        sem_latest,
+                    )
+                })
+                .unwrap();
+        }
 
         std::thread::Builder::new()
             .name("search".into())
-            .spawn(move || search_loop(req_rx, proxy, searcher, embed, paths, root))
+            .spawn(move || {
+                search_loop(
+                    req_rx,
+                    proxy,
+                    searcher,
+                    embed,
+                    paths,
+                    root,
+                    latest_search,
+                    sem_slot,
+                )
+            })
             .unwrap();
     })
 }
@@ -100,6 +173,133 @@ fn status(progress: &Progress, embed: &EmbedService) -> Status {
     }
 }
 
+fn handle_cli_query(
+    searcher: &Searcher,
+    embed: &EmbedService,
+    text: &str,
+    image: Option<PathBuf>,
+    audio: Option<PathBuf>,
+    limit: usize,
+) -> Result<Vec<crate::types::Hit>> {
+    let mut prompt = if text.trim().is_empty() {
+        String::new()
+    } else {
+        embed::query_prompt(text.trim())
+    };
+    let mut media = Vec::new();
+    if let Some(p) = image {
+        prompt.push_str(embed::marker());
+        media.push(Media::File(p));
+    }
+    if let Some(p) = audio {
+        prompt.push_str(embed::marker());
+        media.push(Media::File(p));
+    }
+    let vector = if prompt.is_empty() {
+        None
+    } else {
+        Some(embed.embed(Priority::Query, prompt, media)?)
+    };
+    searcher.full(text, vector.as_deref(), Filter::All, limit)
+}
+
+/// Runs semantic embedding and vector search off `search_loop` so model load/inference never
+/// stalls typing or fast path/keyword updates.
+fn semantic_loop(
+    slot: Arc<(Mutex<Option<SemanticJob>>, Condvar)>,
+    proxy: UiSender,
+    searcher: Searcher,
+    embed: EmbedService,
+    latest: Arc<AtomicU64>,
+) {
+    let (m, cv) = &*slot;
+    loop {
+        let job = {
+            let mut g = m.lock().unwrap();
+            while g.is_none() {
+                g = cv.wait(g).unwrap();
+            }
+            g.take().unwrap()
+        };
+        if job.id < latest.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut prompt = if job.text.is_empty() {
+            String::new()
+        } else {
+            embed::query_prompt(&job.text)
+        };
+        let mut media = Vec::new();
+        if let Some(img) = &job.image {
+            prompt.push_str(embed::marker());
+            media.push(Media::from_image(img));
+        }
+        if let Some(samples) = &job.audio {
+            prompt.push_str(embed::marker());
+            media.push(Media::Audio((**samples).clone()));
+        }
+        if prompt.is_empty() {
+            let _ = proxy.send(UiEvent::Results {
+                id: job.id,
+                hits: Vec::new(),
+                done: true,
+            });
+            continue;
+        }
+
+        let vector = match embed.embed_query(job.id, prompt, media) {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => continue,
+            Err(e) => {
+                let _ = proxy.send(UiEvent::Error(format!("semantic search off: {e}")));
+                None
+            }
+        };
+        if job.id < latest.load(Ordering::Acquire) {
+            continue;
+        }
+        let t0 = Instant::now();
+        let vec_hits = match vector.as_deref() {
+            Some(v) => match searcher.match_vectors(v, job.filter) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = proxy.send(UiEvent::Error(format!("search: {e}")));
+                    continue;
+                }
+            },
+            None => Vec::new(),
+        };
+        let vec_t = t0.elapsed();
+        if job.id < latest.load(Ordering::Acquire) {
+            continue;
+        }
+        match searcher.materialize(
+            &job.text,
+            &job.path_hits,
+            &job.kw_hits,
+            &vec_hits,
+            LIMIT,
+            Materialize::Overlay,
+        ) {
+            Ok(hits) => {
+                tracing::debug!(
+                    "semantic merge: vector {vec_t:?}, total {:?} ({} hits)",
+                    t0.elapsed(),
+                    hits.len()
+                );
+                let _ = proxy.send(UiEvent::Results {
+                    id: job.id,
+                    hits,
+                    done: true,
+                });
+            }
+            Err(e) => {
+                let _ = proxy.send(UiEvent::Error(format!("search: {e}")));
+            }
+        }
+    }
+}
+
 fn search_loop(
     rx: Receiver<UiRequest>,
     proxy: UiSender,
@@ -107,10 +307,13 @@ fn search_loop(
     embed: EmbedService,
     paths: Arc<PathList>,
     root: PathBuf,
+    latest: Arc<AtomicU64>,
+    sem_slot: Arc<(Mutex<Option<SemanticJob>>, Condvar)>,
 ) {
     let send = |e: UiEvent| {
         proxy.send(e);
     };
+    let is_stale = |id: u64| id < latest.load(Ordering::Acquire);
     // Requests read ahead of their turn, in arrival order.
     let mut pending: VecDeque<UiRequest> = VecDeque::new();
     loop {
@@ -159,36 +362,97 @@ fn search_loop(
                 image,
                 audio,
                 filter,
+                sent_at,
             } => {
-                let text = text.trim().to_string();
-                if !text.is_empty() {
-                    // Paths first, then keywords: the keyword pass can take half a second,
-                    // and a newer keystroke makes it useless.
-                    match searcher.paths(&text, filter, LIMIT) {
-                        Ok(hits) => send(UiEvent::Results {
-                            id,
-                            hits,
-                            done: false,
-                        }),
+                embed.cancel_queries_before(id);
+                if is_stale(id) {
+                    continue;
+                }
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() && image.is_none() && audio.is_none() {
+                    send(UiEvent::Results {
+                        id,
+                        hits: Vec::new(),
+                        done: true,
+                    });
+                    continue;
+                }
+
+                let t0 = Instant::now();
+                let mut path_hits = Vec::new();
+                let mut kw_hits = Vec::new();
+                if !trimmed.is_empty() {
+                    // Pass 1: paths only.
+                    match searcher.match_paths(&trimmed, filter) {
+                        Ok(items) => {
+                            path_hits = items;
+                            match searcher.materialize(
+                                &trimmed,
+                                &path_hits,
+                                &[],
+                                &[],
+                                LIMIT,
+                                Materialize::PathsOnly,
+                            ) {
+                                Ok(hits) => send(UiEvent::Results {
+                                    id,
+                                    hits,
+                                    done: false,
+                                }),
+                                Err(e) => send(UiEvent::Error(format!("search: {e}"))),
+                            }
+                        }
                         Err(e) => send(UiEvent::Error(format!("search: {e}"))),
                     }
-                    if newer_search(&rx, &mut pending) {
+                    let path_t = t0.elapsed();
+                    if is_stale(id) || newer_search(&rx, &mut pending) {
                         continue;
                     }
-                    match searcher.fast(&text, filter, LIMIT) {
-                        Ok(hits) => send(UiEvent::Results {
-                            id,
-                            hits,
-                            done: false,
-                        }),
+                    // Pass 2: add FTS5 keyword matches while reusing Pass 1 path matches.
+                    // Pass raw `text` so a trailing space marks the last word as complete.
+                    match searcher.match_keyword(&text, filter) {
+                        Ok(Some(items)) => {
+                            kw_hits = items;
+                            if is_stale(id) || newer_search(&rx, &mut pending) {
+                                continue;
+                            }
+                            let fts_t = t0.elapsed();
+                            match searcher.materialize(
+                                &trimmed,
+                                &path_hits,
+                                &kw_hits,
+                                &[],
+                                LIMIT,
+                                Materialize::Overlay,
+                            ) {
+                                Ok(hits) => {
+                                    tracing::debug!(
+                                        "search times, cumulative: path {path_t:?}, keyword {fts_t:?}, rows {:?} ({} hits)",
+                                        t0.elapsed(),
+                                        hits.len()
+                                    );
+                                    send(UiEvent::Results {
+                                        id,
+                                        hits,
+                                        done: false,
+                                    });
+                                }
+                                Err(e) => send(UiEvent::Error(format!("search: {e}"))),
+                            }
+                        }
+                        Ok(None) => continue,
                         Err(e) => send(UiEvent::Error(format!("search: {e}"))),
                     }
                 }
-                // The typing pause. Only a newer search ends it early.
-                let deadline = Instant::now() + DEBOUNCE;
-                let mut stale = false;
+                // Wait out the remainder of the typing pause measured from keystroke time.
+                let deadline = sent_at + DEBOUNCE;
+                let mut stale = is_stale(id);
                 while !stale {
-                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(wait) {
                         Ok(r) => {
                             stale = matches!(r, UiRequest::Search { .. });
                             pending.push_back(r);
@@ -197,52 +461,22 @@ fn search_loop(
                         Err(RecvTimeoutError::Timeout) => break,
                     }
                 }
-                if stale {
+                if stale || is_stale(id) || newer_search(&rx, &mut pending) {
                     continue;
                 }
 
-                let mut prompt = if text.is_empty() {
-                    String::new()
-                } else {
-                    embed::query_prompt(&text)
-                };
-                let mut media = Vec::new();
-                if let Some(img) = &image {
-                    prompt.push_str(embed::marker());
-                    media.push(Media::from_image(img));
-                }
-                if let Some(samples) = audio {
-                    prompt.push_str(embed::marker());
-                    media.push(Media::Audio(samples));
-                }
-                if prompt.is_empty() {
-                    send(UiEvent::Results {
-                        id,
-                        hits: Vec::new(),
-                        done: true,
-                    });
-                    continue;
-                }
-                let vector = embed.embed(Priority::Query, prompt, media);
-                // The user typed on while the model ran: this result is stale.
-                if newer_search(&rx, &mut pending) {
-                    continue;
-                }
-                let vector = match vector {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        send(UiEvent::Error(format!("semantic search off: {e}")));
-                        None
-                    }
-                };
-                match searcher.full(&text, vector.as_deref(), filter, LIMIT) {
-                    Ok(hits) => send(UiEvent::Results {
-                        id,
-                        hits,
-                        done: true,
-                    }),
-                    Err(e) => send(UiEvent::Error(format!("search: {e}"))),
-                }
+                // Hand off to the semantic thread without blocking future keystrokes.
+                let (m, cv) = &*sem_slot;
+                *m.lock().unwrap() = Some(SemanticJob {
+                    id,
+                    text: trimmed,
+                    image,
+                    audio,
+                    filter,
+                    path_hits,
+                    kw_hits,
+                });
+                cv.notify_one();
             }
         }
     }

@@ -1,10 +1,11 @@
 //! The path tier: every path under the root in RAM, fuzzy-matched with nucleo.
 
-use crate::config::home;
+use crate::config::{home, trim_heap};
 use crate::tiers::path_walker;
 use ignore::WalkState;
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Injector, Nucleo, Utf32String};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,12 +14,24 @@ use std::time::{Duration, Instant};
 const MAX_AGE: Duration = Duration::from_secs(60);
 /// Paths a walker thread buffers before it hands them over.
 const BATCH: usize = 4096;
+/// Bounded worker count avoids spawning 32+ threads and glibc arenas while keeping fuzzy match fast.
+fn worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(4, 12))
+        .unwrap_or(4)
+}
+/// Parallel directory walker threads; 4 saturates NVMe/dcache without excess arena churn.
+const WALK_THREADS: usize = 4;
 /// The longest a search waits for nucleo, so a streaming walk cannot stall it.
 const MAX_WAIT: Duration = Duration::from_secs(2);
 
+/// For valid UTF-8 paths (the vast majority), nucleo's own column holds the relative path string
+/// so `data` needs no duplicate heap allocation. Only non-UTF-8 paths keep the raw `OsStr`.
+type StoredPath = Option<Box<OsStr>>;
+
 struct Live {
-    nucleo: Nucleo<PathBuf>,
-    injector: Injector<PathBuf>,
+    nucleo: Nucleo<StoredPath>,
+    injector: Injector<StoredPath>,
     /// The last pattern, so a query that only grew can reuse the previous matches.
     last: String,
 }
@@ -32,7 +45,12 @@ pub struct PathList {
 }
 
 fn new_live() -> Live {
-    let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
+    let nucleo = Nucleo::new(
+        Config::DEFAULT.match_paths(),
+        Arc::new(|| {}),
+        Some(worker_threads()),
+        1,
+    );
     let injector = nucleo.injector();
     Live {
         nucleo,
@@ -42,10 +60,22 @@ fn new_live() -> Live {
 }
 
 /// Matching uses the path relative to `$HOME`, so the home prefix does not score.
-fn push(injector: &Injector<PathBuf>, home: &Path, path: PathBuf) {
-    injector.push(path, |p, cols| {
-        cols[0] = Utf32String::from(p.strip_prefix(home).unwrap_or(p).to_string_lossy().as_ref());
-    });
+fn push(injector: &Injector<StoredPath>, home: &Path, path: &Path) {
+    let rel = path.strip_prefix(home).unwrap_or(path);
+    match rel.to_str() {
+        Some(s) => {
+            injector.push(None, |_, cols| {
+                cols[0] = Utf32String::from(s);
+            });
+        }
+        None => {
+            let raw: Box<OsStr> = rel.as_os_str().into();
+            injector.push(Some(raw), |p, cols| {
+                let s = p.as_deref().unwrap_or_default().to_string_lossy();
+                cols[0] = Utf32String::from(s.as_ref());
+            });
+        }
+    }
 }
 
 /// A walker thread's buffer; it flushes on drop, when the thread ends.
@@ -71,9 +101,11 @@ impl<F: Fn(&mut Vec<PathBuf>)> Drop for Batch<F> {
 
 /// Walks `root` in parallel and hands the file paths to `flush` in batches.
 fn walk(root: &Path, flush: impl Fn(&mut Vec<PathBuf>) + Send + Sync + Clone) {
-    path_walker(root).build_parallel().run(|| {
+    let mut b = path_walker(root);
+    b.threads(WALK_THREADS);
+    b.build_parallel().run(|| {
         let mut batch = Batch {
-            paths: Vec::new(),
+            paths: Vec::with_capacity(BATCH),
             flush: flush.clone(),
         };
         Box::new(move |entry| {
@@ -109,36 +141,49 @@ impl PathList {
             return;
         }
         let (this, root) = (self.clone(), root.to_path_buf());
-        std::thread::spawn(move || {
-            this.walk_into_list(&root);
-            *this.walked.lock().unwrap() = Some(Instant::now());
-            this.walking.store(false, Ordering::Release);
-        });
+        std::thread::Builder::new()
+            .name("path-walk".into())
+            .spawn(move || {
+                this.walk_into_list(&root);
+                *this.walked.lock().unwrap() = Some(Instant::now());
+                this.walking.store(false, Ordering::Release);
+            })
+            .expect("spawn path-walk");
     }
 
     fn walk_into_list(&self, root: &Path) {
+        let home = self.home.clone();
         if self.walked.lock().unwrap().is_none() {
             // The first walk streams into the live list.
             let injector = self.live.lock().unwrap().injector.clone();
-            let home = self.home.clone();
             walk(root, move |b| {
-                b.drain(..).for_each(|p| push(&injector, &home, p))
+                for p in b.drain(..) {
+                    push(&injector, &home, &p);
+                }
             });
         } else {
-            let all = Arc::new(Mutex::new(Vec::new()));
-            let sink = all.clone();
-            walk(root, move |b| sink.lock().unwrap().append(b));
-            self.set(std::mem::take(&mut *all.lock().unwrap()));
+            // Stream directly into the replacement Nucleo without buffering all paths in a Vec.
+            let fresh = new_live();
+            let injector = fresh.injector.clone();
+            walk(root, move |b| {
+                for p in b.drain(..) {
+                    push(&injector, &home, &p);
+                }
+            });
+            let old = std::mem::replace(&mut *self.live.lock().unwrap(), fresh);
+            drop(old);
+            trim_heap();
         }
     }
 
     /// Replaces the list at once, for the CLI query over a database.
     pub fn set(&self, paths: Vec<PathBuf>) {
         let fresh = new_live();
-        for p in paths {
+        for p in &paths {
             push(&fresh.injector, &self.home, p);
         }
-        *self.live.lock().unwrap() = fresh;
+        let old = std::mem::replace(&mut *self.live.lock().unwrap(), fresh);
+        drop(old);
     }
 
     /// Best matches first, like fzf with `--scheme path`. Empty query: empty result.
@@ -153,11 +198,17 @@ impl PathList {
         live.nucleo
             .pattern
             .reparse(0, query, CaseMatching::Smart, Normalization::Smart, append);
-        live.last = query.to_string();
+        live.last.clear();
+        live.last.push_str(query);
         let start = Instant::now();
         while live.nucleo.tick(10).running && start.elapsed() < MAX_WAIT {}
         let snap = live.nucleo.snapshot();
         let n = (snap.matched_item_count() as usize).min(limit) as u32;
-        snap.matched_items(..n).map(|i| i.data.clone()).collect()
+        snap.matched_items(..n)
+            .map(|i| match i.data {
+                Some(raw) => self.home.join(raw.as_ref()),
+                None => self.home.join(i.matcher_columns[0].to_string()),
+            })
+            .collect()
     }
 }

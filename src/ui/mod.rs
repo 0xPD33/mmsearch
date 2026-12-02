@@ -2,7 +2,12 @@
 
 use crate::types::{Filter, Hit, Status};
 use anyhow::Result;
+use rusqlite::InterruptHandle;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::Instant;
 use winit::event_loop::EventLoopProxy;
 
 mod app;
@@ -56,10 +61,11 @@ pub enum UiRequest {
     Search {
         id: u64,
         text: String,
-        /// Shared, so a keystroke does not copy the image.
-        image: Option<std::sync::Arc<image::RgbImage>>,
-        audio: Option<Vec<f32>>,
+        /// Shared, so a keystroke does not copy the image or audio buffer.
+        image: Option<Arc<image::RgbImage>>,
+        audio: Option<Arc<Vec<f32>>>,
         filter: Filter,
+        sent_at: Instant,
     },
     /// The overlay opened: refresh the path list and preload the model.
     Shown,
@@ -67,8 +73,19 @@ pub enum UiRequest {
     CaptureRegion,
 }
 
+/// Shared handles the overlay uses to cancel stale searches and load lazy SQLite previews.
+pub struct UiHandles {
+    pub db: PathBuf,
+    pub latest_search: Arc<AtomicU64>,
+    pub sql_interrupt: Arc<InterruptHandle>,
+}
+
 /// Runs the winit event loop on the calling (main) thread. `ready` gets a sender before the
 /// loop starts, so other threads can send events; the overlay drains them in `proxy_wake_up`.
-pub fn run(requests: Sender<UiRequest>, ready: impl FnOnce(UiSender)) -> Result<()> {
-    app::run(requests, ready)
+pub fn run(
+    requests: Sender<UiRequest>,
+    handles: UiHandles,
+    ready: impl FnOnce(UiSender),
+) -> Result<()> {
+    app::run(requests, handles, ready)
 }
