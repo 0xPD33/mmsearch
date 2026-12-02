@@ -30,6 +30,7 @@ Everything runs on your machine. The model runs on your GPU, the index stays in 
 - [Examples](#examples)
 - [Requirements](#requirements)
 - [Install](#install)
+- [Upgrading](#upgrading)
 - [Set up](#set-up)
 - [Use the overlay](#use-the-overlay)
 - [Use the command line](#use-the-command-line)
@@ -216,6 +217,23 @@ EOF
 systemctl --user enable --now mmsearch
 ```
 
+## Upgrading
+
+When you upgrade from schema 2 (v0.1.0 or an earlier commit), mmsearch migrates `~/.local/share/mmsearch/index.db` to schema 3 on the first start. It keeps your vectors and does not re-index your files.
+
+The migration does four things:
+
+- It moves vectors into a separate `vectors` table so startup reads only vectors, not document text.
+- It removes extra vectors that older builds stored for code files.
+- It turns on incremental auto-vacuum so deleted files free disk space.
+- It runs one `VACUUM` to shrink the database file.
+
+Check these three points before you start the upgraded daemon:
+
+- **Free disk space:** `VACUUM` writes a temporary copy (`TMPDIR` or `/var/tmp`) and a WAL file next to `index.db`. Each location needs free space equal to your `index.db` size.
+- **One-time wait:** A large index takes a few minutes to migrate. To watch progress, run `journalctl --user -u mmsearch -f`.
+- **Do not downgrade:** Older schema-2 builds wipe any index with a different schema version. To keep your index, do not run v0.1.0 on a migrated database.
+
 ## Set up
 
 ### 1. Bind a key
@@ -318,7 +336,7 @@ The search field edits like any text field:
 
 ## Use the command line
 
-`mmsearch query` searches the index without the overlay. It works while the daemon runs, and it does not need one.
+`mmsearch query` searches the index without the overlay. When the daemon runs, it asks the daemon over its socket and reuses the loaded vectors and model. If no daemon runs, or if you pass `--db`, it opens the database itself.
 
 ```console
 $ mmsearch query "how much do I owe the plumber" --limit 5
@@ -352,7 +370,7 @@ All commands:
 | `mmsearch daemon` | Run the indexer, search and the overlay. |
 | `mmsearch toggle` | Open or close the overlay. |
 | `mmsearch status [--json]` | Show the index progress and the model state. |
-| `mmsearch query [TEXT] [--image F] [--audio F] [--limit N] [--json]` | Search without the overlay. |
+| `mmsearch query [TEXT] [--image F] [--audio F] [--db FILE] [--limit N] [--json]` | Search without the overlay. |
 | `mmsearch index --root DIR [--db FILE]` | Index one directory once, with no load checks. |
 | `mmsearch embed [--prompt P] [--media F]...` | Print the vector of one input as JSON. |
 
@@ -418,7 +436,7 @@ sequenceDiagram
 
 ### Indexing that stays out of your way
 
-The daemon indexes all the time, so new photos become searchable soon after you save them. A sampler checks the machine every 2 seconds. When the machine is busy, indexing stops and the model leaves the GPU.
+The daemon indexes all the time, so new photos become searchable soon after you save them. While work waits in the queue, a sampler checks the machine every 2 seconds. When the machine is busy, indexing stops and the model leaves the GPU. When the queue is empty, the sampler sleeps.
 
 ```mermaid
 stateDiagram-v2
