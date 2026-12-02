@@ -1,6 +1,6 @@
 [package]
 name = "mmsearch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Multimodal search overlay for Wayland: find files by name, text and meaning"

@@ -138,9 +138,9 @@ sudo apt install libvulkan1 libasound2t64 ffmpeg poppler-utils curl xdg-utils wl
 Then download the binary and start the daemon with your session:
 
 ```sh
-curl -LO https://github.com/0xPD33/mmsearch/releases/download/v0.1.0/mmsearch-v0.1.0-x86_64-linux.tar.gz
-tar xzf mmsearch-v0.1.0-x86_64-linux.tar.gz
-cd mmsearch-v0.1.0-x86_64-linux
+curl -LO https://github.com/0xPD33/mmsearch/releases/download/v0.2.0/mmsearch-v0.2.0-x86_64-linux.tar.gz
+tar xzf mmsearch-v0.2.0-x86_64-linux.tar.gz
+cd mmsearch-v0.2.0-x86_64-linux
 install -Dm755 mmsearch ~/.local/bin/mmsearch
 install -Dm644 mmsearch.service ~/.config/systemd/user/mmsearch.service
 systemctl --user enable --now mmsearch
@@ -177,7 +177,7 @@ curl -sSf https://sh.rustup.rs | sh
 Then build and install mmsearch to `~/.cargo/bin`. The first build takes several minutes, because it compiles llama.cpp and its Vulkan shaders.
 
 ```sh
-cargo install --locked --git https://github.com/0xPD33/mmsearch --tag v0.1.0
+cargo install --locked --git https://github.com/0xPD33/mmsearch --tag v0.2.0
 ```
 
 Both lists were tested in clean Arch Linux and Ubuntu 24.04 containers: the build, an index of the test files, the queries, and the overlay in a headless sway session.
