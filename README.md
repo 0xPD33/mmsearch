@@ -24,27 +24,10 @@ Press a key and type what you remember. mmsearch finds a photo from what it show
 
 Everything runs on your machine. The model runs on your GPU, the index stays in your home directory, and no file leaves your computer.
 
-## Contents
-
-- [Features](#features)
-- [Examples](#examples)
-- [Requirements](#requirements)
-- [Install](#install)
-- [Upgrading](#upgrading)
-- [Set up](#set-up)
-- [Use the overlay](#use-the-overlay)
-- [Use the command line](#use-the-command-line)
-- [How it works](#how-it-works)
-- [Files and privacy](#files-and-privacy)
-- [Troubleshooting](#troubleshooting)
-- [Limits](#limits)
-- [Development](#development)
-- [Credits](#credits)
-
 ## Features
 
 - **Search by meaning.** Type "a cat in the garden" and get the cat photo named `IMG_0412.jpg`.
-- **Every kind of file in one list.** Photos, videos, audio, PDFs, notes and source code share one ranked result list.
+- **Every kind of file in one list.** Photos, videos, audio, PDFs, notes and source code share one ranked list.
 - **Three ways to ask.** Type text, paste or capture an image, or hold a key and speak.
 - **Instant first results.** Path matches show in milliseconds. Keyword and meaning matches join a moment later.
 - **Keyboard or mouse.** Point and click to open, scroll and drag through hundreds of results, and edit the query like any text field.
@@ -70,23 +53,18 @@ These are real results from the files in [`tests/fixtures`](tests/fixtures). Non
 
 - **A Wayland compositor with layer-shell support,** for example niri, Hyprland, sway, river or KDE Plasma. GNOME Shell does not support layer-shell, so the overlay cannot open there. I test mmsearch on niri.
 - **A GPU with a Vulkan driver.** The model uses about 2.3 GB of VRAM while it is loaded. Without Vulkan, llama.cpp runs on the CPU, which is much slower.
-- **About 900 MB of disk for the model,** plus space for the index. One home directory with 214,703 indexed files gave an 8.3 GB index.
+- **About 900 MB of disk for the model,** plus space for the index. One home directory with 376,172 indexed files gave a 12.2 GB index.
 - **A network connection on the first start only.** The daemon downloads the model from Hugging Face once.
 
 ## Install
 
 ### With Nix
 
-To try mmsearch without an install, run the daemon in one terminal:
+To try mmsearch without an install, run the daemon in one terminal and open the overlay from another:
 
 ```sh
 nix run github:0xPD33/mmsearch -- daemon
-```
-
-Then open the overlay from another terminal:
-
-```sh
-nix run github:0xPD33/mmsearch -- toggle
+nix run github:0xPD33/mmsearch -- toggle   # in the other terminal
 ```
 
 On NixOS, add the flake to your system flake:
@@ -117,13 +95,24 @@ nix profile add github:0xPD33/mmsearch   # older Nix: nix profile install
 systemctl --user enable --now ~/.nix-profile/lib/systemd/user/mmsearch.service
 ```
 
-The Nix package puts all the runtime tools on the daemon's `PATH`. You do not have to install them.
+The Nix package puts all the runtime programs on the daemon's `PATH`. You do not have to install them.
 
-### Prebuilt binary
+### Runtime programs
 
-Each [release](https://github.com/0xPD33/mmsearch/releases) has a binary for x86_64 Linux. It needs glibc 2.39 or newer: Ubuntu 24.04, Debian 13, Fedora 40, Arch Linux, Omarchy, or newer. It runs on any 64-bit x86 CPU.
+Without Nix, install the programs that the daemon calls at runtime:
 
-Install the runtime programs first. On Arch Linux and Omarchy:
+| Program | Used for |
+|---|---|
+| `ffmpeg`, `ffprobe` | Video frames and audio |
+| `pdftotext` (poppler) | PDF text |
+| `curl` | The first model download |
+| `xdg-open` (xdg-utils), `setsid` (util-linux) | Opening files |
+| `busctl` (systemd) | Showing a file in its folder |
+| `wl-copy`, `wl-paste` (wl-clipboard) | Copying paths and pasting images |
+| `slurp` | Selecting a screen region |
+| `notify-send` (libnotify) | Errors from `mmsearch toggle` |
+
+On Arch Linux and Omarchy:
 
 ```sh
 sudo pacman -S --needed vulkan-icd-loader alsa-lib ffmpeg poppler curl xdg-utils wl-clipboard slurp libnotify
@@ -135,7 +124,11 @@ On Ubuntu and Debian:
 sudo apt install libvulkan1 libasound2t64 ffmpeg poppler-utils curl xdg-utils wl-clipboard slurp libnotify-bin
 ```
 
-Then download the binary and start the daemon with your session:
+### Prebuilt binary
+
+Each [release](https://github.com/0xPD33/mmsearch/releases) has a binary for x86_64 Linux. It needs glibc 2.39 or newer: Ubuntu 24.04, Debian 13, Fedora 40, Arch Linux, Omarchy, or newer. It runs on any 64-bit x86 CPU.
+
+Install the [runtime programs](#runtime-programs). Then download the binary and start the daemon with your session:
 
 ```sh
 curl -LO https://github.com/0xPD33/mmsearch/releases/download/v0.2.0/mmsearch-v0.2.0-x86_64-linux.tar.gz
@@ -150,6 +143,9 @@ Make sure that `~/.local/bin` is in your `PATH`, so that your compositor key bin
 
 ### From source
 
+<details>
+<summary>Build dependencies, build commands and the systemd unit</summary>
+
 You need these build dependencies:
 
 - A recent stable Rust (the repository pins 1.97.1)
@@ -162,38 +158,23 @@ On Arch Linux and Omarchy:
 
 ```sh
 sudo pacman -S --needed base-devel rustup git cmake pkgconf clang shaderc vulkan-headers vulkan-icd-loader spirv-headers wayland libxkbcommon alsa-lib
-sudo pacman -S --needed ffmpeg poppler curl xdg-utils wl-clipboard slurp libnotify
 rustup default stable
 ```
 
-On Ubuntu 24.04 and Debian. The `rustc` package is too old, so install Rust with [rustup](https://rustup.rs):
+On Ubuntu 24.04 and Debian, the `rustc` package is too old, so install Rust with [rustup](https://rustup.rs):
 
 ```sh
 sudo apt install build-essential curl git cmake pkg-config clang libclang-dev glslc libvulkan-dev spirv-headers libwayland-dev libxkbcommon-dev libasound2-dev
-sudo apt install ffmpeg poppler-utils xdg-utils wl-clipboard slurp libnotify-bin
 curl -sSf https://sh.rustup.rs | sh
 ```
 
-Then build and install mmsearch to `~/.cargo/bin`. The first build takes several minutes, because it compiles llama.cpp and its Vulkan shaders.
+Install the [runtime programs](#runtime-programs). Then build and install mmsearch to `~/.cargo/bin`. The first build takes several minutes, because it compiles llama.cpp and its Vulkan shaders.
 
 ```sh
 cargo install --locked --git https://github.com/0xPD33/mmsearch --tag v0.2.0
 ```
 
-Both lists were tested in clean Arch Linux and Ubuntu 24.04 containers: the build, an index of the test files, the queries, and the overlay in a headless sway session.
-
-The daemon calls these programs at runtime. The second command of each list above installs them:
-
-| Program | Used for |
-|---|---|
-| `ffmpeg`, `ffprobe` | Video frames and audio |
-| `pdftotext` (poppler) | PDF text |
-| `curl` | The first model download |
-| `xdg-open` (xdg-utils), `setsid` (util-linux) | Opening files |
-| `busctl` (systemd) | Showing a file in its folder |
-| `wl-copy`, `wl-paste` (wl-clipboard) | Copying paths and pasting images |
-| `slurp` | Selecting a screen region |
-| `notify-send` (libnotify) | Errors from `mmsearch toggle` |
+These package lists were tested in clean Arch Linux and Ubuntu 24.04 containers: the build, an index of the test files, the queries, and the overlay in a headless sway session.
 
 Then add a systemd user unit, so the daemon starts with your session:
 
@@ -217,11 +198,11 @@ EOF
 systemctl --user enable --now mmsearch
 ```
 
+</details>
+
 ## Upgrading
 
-When you upgrade from schema 2 (v0.1.0 or an earlier commit), mmsearch migrates `~/.local/share/mmsearch/index.db` to schema 3 on the first start. It keeps your vectors and does not re-index your files.
-
-The migration does four things:
+On the first start after an upgrade from schema 2 (v0.1.0 or an earlier commit), mmsearch migrates `~/.local/share/mmsearch/index.db` to schema 3. It keeps your vectors and does not re-index your files. The migration does four things:
 
 - It moves vectors into a separate `vectors` table so startup reads only vectors, not document text.
 - It removes extra vectors that older builds stored for code files.
@@ -240,25 +221,11 @@ Check these three points before you start the upgraded daemon:
 
 Bind `mmsearch toggle` to a free key in your compositor. These examples use `Mod+Space`.
 
-niri, in `~/.config/niri/config.kdl`:
-
-```kdl
-binds {
-    Mod+Space { spawn "mmsearch" "toggle"; }
-}
-```
-
-Hyprland, in `~/.config/hypr/hyprland.conf`:
-
-```ini
-bind = SUPER, SPACE, exec, mmsearch toggle
-```
-
-sway, in `~/.config/sway/config`:
-
-```
-bindsym $mod+space exec mmsearch toggle
-```
+| Compositor | Config file | Line |
+|---|---|---|
+| niri | `~/.config/niri/config.kdl` | `Mod+Space { spawn "mmsearch" "toggle"; }` inside `binds { }` |
+| Hyprland | `~/.config/hypr/hyprland.conf` | `bind = SUPER, SPACE, exec, mmsearch toggle` |
+| sway | `~/.config/sway/config` | `bindsym $mod+space exec mmsearch toggle` |
 
 ### 2. Let the first index run
 
@@ -305,7 +272,8 @@ You can combine text with an image. For example, paste a photo of a car and type
 | `Ctrl+=` `Ctrl+-` `Ctrl+0` | Make the overlay bigger, smaller, or the default size. |
 | `Esc` | Close the overlay. |
 
-The search field edits like any text field:
+<details>
+<summary>The search field edits like any text field. Show its keys.</summary>
 
 | Key | Action |
 |---|---|
@@ -318,7 +286,12 @@ The search field edits like any text field:
 | `Ctrl+W`, `Ctrl+U` | Delete the word before the caret, clear the query. |
 | `Backspace` on an empty query | Remove the image or voice query. |
 
+</details>
+
 ### Mouse
+
+<details>
+<summary>Mouse actions</summary>
 
 | Action | Result |
 |---|---|
@@ -333,6 +306,8 @@ The search field edits like any text field:
 | Click the × in the search field | Clear the query. |
 | Click an attached image or voice chip | Remove it. |
 | Click an example in the empty overlay | Search for it. |
+
+</details>
 
 ## Use the command line
 
@@ -406,7 +381,7 @@ flowchart LR
     M(["EmbeddingGemma 2<br/>llama.cpp on your GPU"]) --> S[("One vector space")]
 ```
 
-The daemon runs the model in-process through llama.cpp with Vulkan. Your query and your files go through the same model, so a text query can find an image and an image query can find a video.
+Your query and your files go through the same model, so a text query can find an image and an image query can find a video.
 
 ### Three matchers, one list
 
@@ -499,6 +474,36 @@ systemctl --user restart mmsearch
 
 The daemon reads `.ignore` files when it starts, so restart it after you change one.
 
+## Benchmarks
+
+I measured v0.2.0 on an AMD Ryzen 9 9950X3D (16 cores) with an NVIDIA RTX 5060 Ti (16 GB). The index held one home directory: 376,172 files, 2,484,099 text chunks and 375,752 vectors. With the model loaded, the daemon used 2.3 GB of VRAM. Without file cache, it used 1.1 GB of memory, of which 0.6 GB was in swap.
+
+### Search
+
+Each total is the median of 10 runs of `mmsearch query` through the daemon, with the queries in rotation. It includes the process start, the query embedding and all three matchers.
+
+| Query | Total | Path | Keyword | Vector scan |
+|---|---|---|---|---|
+| `kitten` | 46 ms | 15 ms | 1 ms | 4 ms |
+| `sea turtle` | 73 ms | 25 ms | 1 ms | 4 ms |
+| `trip to portugal` | 102 ms | 23 ms | 36 ms | 4 ms |
+| `how much do I owe the plumber` | 104 ms | 11 ms | 58 ms | 4 ms |
+| `parse_config_line` | 113 ms | 8 ms | 73 ms | 5 ms |
+| `a cat in the garden` | 230 ms | 37 ms | 117 ms | 4 ms |
+
+The stage columns are the median of 3 runs of `mmsearch query --db` with `RUST_LOG=mmsearch=debug`. That command matches only the 376,172 indexed paths, and the daemon matches more. It takes about 1.9 s in total, because it loads the vectors and the model first.
+
+### Indexing
+
+`mmsearch index` ran on copies of the files in [`tests/fixtures`](tests/fixtures). Each rate comes from two warm runs of different sizes, so the model load does not count.
+
+| Kind | Input | Rate |
+|---|---|---|
+| Images | JPEG photos, 960 px wide | 8.8 files per second |
+| Video | A 6-second clip, 640×480 | 1.0 files per second |
+| Audio | An 11-second clip | 16.6 files per second |
+| Text | Markdown, in chunks of about 500 tokens | 60 chunks per second |
+
 ## Files and privacy
 
 mmsearch makes one network connection: the first model download from Hugging Face. Nothing else leaves your machine.
@@ -522,7 +527,7 @@ systemctl --user start mmsearch
 
 **`mmsearch toggle` says `no daemon at ...`.** The daemon does not run. Start it with `systemctl --user start mmsearch`, and read its log with `journalctl --user -u mmsearch`.
 
-**The overlay does not open.** Your compositor must support the layer-shell protocol. GNOME Shell does not support it.
+**The overlay does not open.** Your compositor must support the layer-shell protocol. GNOME Shell does not.
 
 **The status shows `paused (...)`.** This is normal while a game, a build or a battery runs the machine. Indexing continues 30 seconds after the load ends. Searches still work.
 
