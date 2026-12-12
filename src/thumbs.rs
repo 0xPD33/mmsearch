@@ -84,6 +84,7 @@ pub fn store_and_return(path: &Path, img: &image::DynamicImage) -> Result<RgbaIm
         let mut enc = png::Encoder::new(file, small.width(), small.height());
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
         enc.add_text_chunk("Thumb::URI".into(), u)?;
         enc.add_text_chunk("Thumb::MTime".into(), mtime(path).unwrap_or(0).to_string())?;
         enc.write_header()?.write_image_data(small.as_raw())?;

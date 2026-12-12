@@ -167,9 +167,13 @@ fn audio_pieces(path: &Path) -> Result<Vec<Piece>> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error"])
         .args(INPUT_PROTOCOLS)
+        .args(["-threads", "1"])
         .arg("-i")
         .arg(path)
         .args([
+            "-vn",
+            "-sn",
+            "-dn",
             "-t",
             &AUDIO_SECONDS.to_string(),
             "-ac",
@@ -230,11 +234,16 @@ fn decode_ppm(raw: &[u8]) -> Result<image::RgbImage> {
 
 fn grab_video_frame(path: &Path, scale: &str, seek: Option<f64>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error"]).args(INPUT_PROTOCOLS);
+    cmd.args(["-v", "error"])
+        .args(INPUT_PROTOCOLS)
+        .args(["-threads", "1"]);
     if let Some(t) = seek {
         cmd.args(["-ss", &format!("{t:.3}")]);
     }
     cmd.arg("-i").arg(path).args([
+        "-an",
+        "-sn",
+        "-dn",
         "-frames:v",
         "1",
         "-vf",

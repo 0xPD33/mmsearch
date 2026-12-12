@@ -7,9 +7,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-/// The model attends in both directions, so llama.cpp must get a whole prompt in one ubatch.
+/// The maximum context window across all modalities.
 pub const N_CTX: u32 = 8192;
+/// Default context size: covers text queries, text/code/PDF chunks, images and 30 s voice clips
+/// while using ~64x less attention/per-layer scratch VRAM and pinned host RAM than 8192.
+const DEFAULT_CTX: u32 = 1024;
+/// Intermediate context bucket for 8-frame videos (~2400 tokens) without allocating the 8192 graph.
+const MID_CTX: u32 = 3072;
 const IMAGE_TOKENS: i32 = 280;
+/// Batches up to 4 images or video frames into one `mtmd_batch_encode` GPU pass.
+const MTMD_BATCH_MAX_TOKENS: i32 = 1280;
 /// Each input runs in its own `llama_process` call: bidirectional attention is O(N^2), so
 /// packing sequences together increases both compute and scratch RAM.
 const MAX_SEQ: u32 = 1;
@@ -55,9 +62,14 @@ impl Media {
 pub struct Embedder {
     model: *mut sys::llama_model,
     ctx: *mut sys::llama_context,
+    ctx_size: u32,
+    /// Loaded lazily only when media (image, video, audio) is embedded.
     mctx: *mut sys::mtmd_context,
+    mmproj_path: PathBuf,
     /// Reused across calls via `llama_batch_ext_clear` to avoid repeated host allocations.
     batch: *mut sys::llama_batch_ext,
+    /// Reusable token buffer for text-only inputs.
+    tok_buf: Vec<sys::llama_token>,
     /// False when llama.cpp finds no GPU, for example without a Vulkan driver.
     pub gpu: bool,
 }
@@ -65,13 +77,15 @@ pub struct Embedder {
 impl Embedder {
     pub fn load(model_path: &Path, mmproj_path: &Path) -> Result<Self> {
         let model_c = c_path(model_path)?;
-        let mmproj_c = c_path(mmproj_path)?;
         // Drop frees whatever is non-null if a later step fails.
         let mut this = Self {
             model: ptr::null_mut(),
             ctx: ptr::null_mut(),
+            ctx_size: 0,
             mctx: ptr::null_mut(),
+            mmproj_path: mmproj_path.to_path_buf(),
             batch: ptr::null_mut(),
+            tok_buf: Vec::new(),
             gpu: false,
         };
         unsafe {
@@ -91,22 +105,41 @@ impl Embedder {
                 "cannot load {}",
                 model_path.display()
             );
+        }
+        this.resize_ctx(DEFAULT_CTX)?;
+        Ok(this)
+    }
 
-            let mut cp = sys::llama_context_default_params();
-            cp.embeddings = true;
-            cp.pooling_type = sys::LLAMA_POOLING_TYPE_MEAN;
-            cp.n_ctx = N_CTX;
-            cp.n_batch = N_CTX;
-            cp.n_ubatch = N_CTX;
-            cp.n_seq_max = MAX_SEQ;
-            // Without a unified cache, each sequence gets only N_CTX / MAX_SEQ tokens.
-            cp.kv_unified = true;
-            this.ctx = sys::llama_init_from_model(this.model, cp);
-            ensure!(!this.ctx.is_null(), "cannot create the llama context");
+    pub fn has_media_loaded(&self) -> bool {
+        !self.mctx.is_null()
+    }
 
-            this.batch = sys::llama_batch_ext_init(this.ctx);
-            ensure!(!this.batch.is_null(), "cannot create the llama batch");
+    /// Frees the multimodal projector (`mmproj`) while keeping the compact text model warm.
+    pub fn unload_media(&mut self) {
+        if !self.mctx.is_null() {
+            unsafe { sys::mtmd_free(self.mctx) };
+            self.mctx = ptr::null_mut();
+        }
+    }
 
+    pub fn is_ctx_oversized(&self) -> bool {
+        self.ctx_size > DEFAULT_CTX
+    }
+
+    /// Shrinks an expanded context back to `DEFAULT_CTX` to return compute VRAM and host RAM.
+    pub fn shrink_ctx(&mut self) -> Result<()> {
+        if self.ctx_size > DEFAULT_CTX {
+            self.resize_ctx(DEFAULT_CTX)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_mtmd(&mut self) -> Result<()> {
+        if !self.mctx.is_null() {
+            return Ok(());
+        }
+        let mmproj_c = c_path(&self.mmproj_path)?;
+        unsafe {
             let mut mparams = sys::mtmd_context_params_default();
             mparams.use_gpu = true;
             mparams.print_timings = false;
@@ -115,18 +148,157 @@ impl Embedder {
             // downscales, so a small image gets fewer tokens and a different vector.
             mparams.image_min_tokens = IMAGE_TOKENS;
             mparams.image_max_tokens = IMAGE_TOKENS;
-            this.mctx = sys::mtmd_init_from_file(mmproj_c.as_ptr(), this.model, mparams);
+            mparams.batch_max_tokens = MTMD_BATCH_MAX_TOKENS;
+            self.mctx = sys::mtmd_init_from_file(mmproj_c.as_ptr(), self.model, mparams);
             ensure!(
-                !this.mctx.is_null(),
+                !self.mctx.is_null(),
                 "cannot load {}",
-                mmproj_path.display()
+                self.mmproj_path.display()
             );
         }
-        Ok(this)
+        Ok(())
+    }
+
+    fn ensure_ctx_capacity(&mut self, needed: usize) -> Result<()> {
+        let needed = needed.min(N_CTX as usize) as u32;
+        if needed <= self.ctx_size && !self.ctx.is_null() {
+            return Ok(());
+        }
+        let target = if needed <= DEFAULT_CTX {
+            DEFAULT_CTX
+        } else if needed <= MID_CTX {
+            MID_CTX
+        } else {
+            N_CTX
+        };
+        self.resize_ctx(target)
+    }
+
+    fn resize_ctx(&mut self, target: u32) -> Result<()> {
+        unsafe {
+            // Free existing context first so peak VRAM never holds two graphs at once.
+            if !self.batch.is_null() {
+                sys::llama_batch_ext_free(self.batch);
+                self.batch = ptr::null_mut();
+            }
+            if !self.ctx.is_null() {
+                sys::llama_free(self.ctx);
+                self.ctx = ptr::null_mut();
+            }
+            self.ctx_size = 0;
+
+            let mut cp = sys::llama_context_default_params();
+            cp.embeddings = true;
+            cp.pooling_type = sys::LLAMA_POOLING_TYPE_MEAN;
+            cp.n_ctx = target;
+            cp.n_batch = target;
+            cp.n_ubatch = target;
+            cp.n_seq_max = MAX_SEQ;
+            cp.kv_unified = true;
+            cp.no_perf = true;
+            self.ctx = sys::llama_init_from_model(self.model, cp);
+            ensure!(!self.ctx.is_null(), "cannot create the llama context");
+
+            self.batch = sys::llama_batch_ext_init(self.ctx);
+            ensure!(!self.batch.is_null(), "cannot create the llama batch");
+            self.ctx_size = target;
+        }
+        Ok(())
     }
 
     /// Embeds one input into a unit vector. `prompt` holds one [`marker`] per item in `media`, in order.
     pub fn embed(&mut self, prompt: &str, media: &[Media]) -> Result<Vec<f32>> {
+        if media.is_empty() {
+            return self.embed_text_one(prompt);
+        }
+        self.ensure_mtmd()?;
+        let chunks = self.tokenize_media(prompt, media)?;
+        self.embed_tokenized_chunks(&chunks)
+    }
+
+    /// Embeds multiple media inputs (e.g. a batch of photos) while batching compatible vision
+    /// chunks through `mtmd_batch_encode` to reduce GPU launches.
+    pub fn embed_media_batch(&mut self, items: &[(String, Vec<Media>)]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            return Ok(vec![self.embed(&items[0].0, &items[0].1)?]);
+        }
+        self.ensure_mtmd()?;
+
+        let mut all_chunks = Vec::with_capacity(items.len());
+        let mut media_ptrs: Vec<*const sys::mtmd_input_chunk> = Vec::new();
+        for (prompt, media) in items {
+            let chunks = self.tokenize_media(prompt, media)?;
+            unsafe {
+                for i in 0..sys::mtmd_input_chunks_size(chunks.0) {
+                    let c = sys::mtmd_input_chunks_get(chunks.0, i);
+                    if sys::mtmd_input_chunk_get_type(c) != sys::MTMD_INPUT_CHUNK_TYPE_TEXT {
+                        media_ptrs.push(c);
+                    }
+                }
+            }
+            all_chunks.push(chunks);
+        }
+
+        let encoded = self.encode_media_chunks_batched(&media_ptrs)?;
+        let n_embd = unsafe { sys::llama_model_n_embd_inp(self.model) as usize };
+        let mut media_idx = 0usize;
+        let mut out = Vec::with_capacity(all_chunks.len());
+        for chunks in &all_chunks {
+            let total = unsafe { chunks_total_tokens(chunks.0) };
+            self.ensure_ctx_capacity(total)?;
+            unsafe {
+                sys::llama_batch_ext_clear(self.batch);
+                let mut pos: sys::llama_pos = 0;
+                let cap = self.ctx_size as i32;
+                for i in 0..sys::mtmd_input_chunks_size(chunks.0) {
+                    let chunk = sys::mtmd_input_chunks_get(chunks.0, i);
+                    if sys::mtmd_input_chunk_get_type(chunk) == sys::MTMD_INPUT_CHUNK_TYPE_TEXT {
+                        let mut n = 0;
+                        let tokens = sys::mtmd_input_chunk_get_tokens_text(chunk, &mut n);
+                        for &token in std::slice::from_raw_parts(tokens, n) {
+                            if pos >= cap {
+                                break;
+                            }
+                            batch_push(
+                                self.batch,
+                                sys::llama_batch_ext_add_token(self.batch, 0, token),
+                                pos,
+                            )?;
+                            pos += 1;
+                        }
+                    } else {
+                        let (off, n) = encoded.spans[media_idx];
+                        media_idx += 1;
+                        let rows = &encoded.data[off..off + n * n_embd];
+                        for row in rows.chunks_exact(n_embd) {
+                            if pos >= cap {
+                                break;
+                            }
+                            let embd = sys::llama_embd {
+                                data: row.as_ptr(),
+                                n_rows: 1,
+                                n_embd,
+                            };
+                            batch_push(
+                                self.batch,
+                                sys::llama_batch_ext_add_embd(self.batch, 0, embd),
+                                pos,
+                            )?;
+                            pos += 1;
+                        }
+                    }
+                }
+                self.process()?;
+                out.push(self.pooled(0)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn tokenize_media(&self, prompt: &str, media: &[Media]) -> Result<Chunks> {
         let bitmaps = media
             .iter()
             .map(|m| self.bitmap(m))
@@ -136,7 +308,6 @@ impl Embedder {
             .map(|b| b.0 as *const sys::mtmd_bitmap)
             .collect();
         let prompt_c = CString::new(prompt)?;
-
         unsafe {
             let chunks = Chunks(sys::mtmd_input_chunks_init());
             let text = sys::mtmd_input_text {
@@ -155,10 +326,40 @@ impl Embedder {
                 bitmap_ptrs.len(),
             );
             ensure!(rc == 0, "mtmd_tokenize failed with {rc}");
+            Ok(chunks)
+        }
+    }
 
-            let n_embd = sys::llama_model_n_embd_inp(self.model) as usize;
+    fn embed_tokenized_chunks(&mut self, chunks: &Chunks) -> Result<Vec<f32>> {
+        let (total_tokens, media_ptrs) = unsafe {
+            let n_chunks = sys::mtmd_input_chunks_size(chunks.0);
+            let mut total = 0usize;
+            let mut ptrs = Vec::new();
+            for i in 0..n_chunks {
+                let c = sys::mtmd_input_chunks_get(chunks.0, i);
+                total += sys::mtmd_input_chunk_get_n_tokens(c);
+                if sys::mtmd_input_chunk_get_type(c) != sys::MTMD_INPUT_CHUNK_TYPE_TEXT {
+                    ptrs.push(c);
+                }
+            }
+            (total, ptrs)
+        };
+        self.ensure_ctx_capacity(total_tokens)?;
+
+        let n_embd = unsafe { sys::llama_model_n_embd_inp(self.model) as usize };
+        let cap = self.ctx_size as i32;
+
+        // Multi-frame inputs (such as 8-frame videos) encode compatible vision chunks in batches.
+        let batched = if media_ptrs.len() >= 2 {
+            Some(self.encode_media_chunks_batched(&media_ptrs)?)
+        } else {
+            None
+        };
+
+        unsafe {
             sys::llama_batch_ext_clear(self.batch);
             let mut pos: sys::llama_pos = 0;
+            let mut media_idx = 0usize;
 
             for i in 0..sys::mtmd_input_chunks_size(chunks.0) {
                 let chunk = sys::mtmd_input_chunks_get(chunks.0, i);
@@ -166,6 +367,9 @@ impl Embedder {
                     let mut n = 0;
                     let tokens = sys::mtmd_input_chunk_get_tokens_text(chunk, &mut n);
                     for &token in std::slice::from_raw_parts(tokens, n) {
+                        if pos >= cap {
+                            break;
+                        }
                         batch_push(
                             self.batch,
                             sys::llama_batch_ext_add_token(self.batch, 0, token),
@@ -174,17 +378,22 @@ impl Embedder {
                         pos += 1;
                     }
                 } else {
-                    ensure!(
-                        sys::mtmd_encode_chunk(self.mctx, chunk) == 0,
-                        "media encode failed"
-                    );
-                    let n = sys::mtmd_input_chunk_get_n_tokens(chunk);
-                    // The batch copies each row, so the mtmd output buffer can be reused.
-                    let rows = std::slice::from_raw_parts(
-                        sys::mtmd_get_output_embd(self.mctx),
-                        n * n_embd,
-                    );
+                    let rows: &[f32] = if let Some(enc) = &batched {
+                        let (off, n) = enc.spans[media_idx];
+                        media_idx += 1;
+                        &enc.data[off..off + n * n_embd]
+                    } else {
+                        ensure!(
+                            sys::mtmd_encode_chunk(self.mctx, chunk) == 0,
+                            "media encode failed"
+                        );
+                        let n = sys::mtmd_input_chunk_get_n_tokens(chunk);
+                        std::slice::from_raw_parts(sys::mtmd_get_output_embd(self.mctx), n * n_embd)
+                    };
                     for row in rows.chunks_exact(n_embd) {
+                        if pos >= cap {
+                            break;
+                        }
                         let embd = sys::llama_embd {
                             data: row.as_ptr(),
                             n_rows: 1,
@@ -204,58 +413,129 @@ impl Embedder {
         }
     }
 
+    /// Encodes a slice of non-text chunks, packing compatible chunks into `mtmd_batch_encode`.
+    fn encode_media_chunks_batched(
+        &self,
+        media_ptrs: &[*const sys::mtmd_input_chunk],
+    ) -> Result<EncodedMedia> {
+        let n_embd = unsafe { sys::llama_model_n_embd_inp(self.model) as usize };
+        let total_tokens: usize = unsafe {
+            media_ptrs
+                .iter()
+                .map(|&c| sys::mtmd_input_chunk_get_n_tokens(c))
+                .sum()
+        };
+        let mut data = Vec::with_capacity(total_tokens * n_embd);
+        let mut spans = Vec::with_capacity(media_ptrs.len());
+
+        let mut i = 0usize;
+        while i < media_ptrs.len() {
+            unsafe {
+                let batch = MtmdBatch(sys::mtmd_batch_init(self.mctx));
+                ensure!(!batch.0.is_null(), "mtmd_batch_init failed");
+                let start = i;
+                while i < media_ptrs.len() {
+                    let rc = sys::mtmd_batch_add_chunk(batch.0, media_ptrs[i]);
+                    if rc == 0 {
+                        i += 1;
+                    } else if rc == 2 || rc == 3 {
+                        ensure!(i > start, "chunk rejected from empty mtmd batch ({rc})");
+                        break;
+                    } else {
+                        bail!("mtmd_batch_add_chunk failed with {rc}");
+                    }
+                }
+                let count = i - start;
+                if count == 1 {
+                    let c = media_ptrs[start];
+                    ensure!(
+                        sys::mtmd_encode_chunk(self.mctx, c) == 0,
+                        "media encode failed"
+                    );
+                    let n = sys::mtmd_input_chunk_get_n_tokens(c);
+                    let src = std::slice::from_raw_parts(
+                        sys::mtmd_get_output_embd(self.mctx),
+                        n * n_embd,
+                    );
+                    let off = data.len();
+                    data.extend_from_slice(src);
+                    spans.push((off, n));
+                } else {
+                    ensure!(
+                        sys::mtmd_batch_encode(batch.0) == 0,
+                        "mtmd_batch_encode failed"
+                    );
+                    for &c in &media_ptrs[start..i] {
+                        let ptr = sys::mtmd_batch_get_output_embd(batch.0, c);
+                        ensure!(!ptr.is_null(), "missing batch output embedding");
+                        let n = sys::mtmd_input_chunk_get_n_tokens(c);
+                        let src = std::slice::from_raw_parts(ptr, n * n_embd);
+                        let off = data.len();
+                        data.extend_from_slice(src);
+                        spans.push((off, n));
+                    }
+                }
+            }
+        }
+        Ok(EncodedMedia { data, spans })
+    }
+
+    fn embed_text_one(&mut self, prompt: &str) -> Result<Vec<f32>> {
+        self.tokenize_into(prompt)?;
+        let n_tok = self.tok_buf.len();
+        self.ensure_ctx_capacity(n_tok)?;
+        unsafe {
+            sys::llama_batch_ext_clear(self.batch);
+            for (pos, &t) in self.tok_buf.iter().enumerate() {
+                batch_push(
+                    self.batch,
+                    sys::llama_batch_ext_add_token(self.batch, 0, t),
+                    pos as i32,
+                )?;
+            }
+            self.process()?;
+            self.pooled(0)
+        }
+    }
+
     /// Embeds text-only inputs, one sequence per `llama_process` call. Each input is cut to fit the context.
     pub fn embed_texts(&mut self, prompts: &[String]) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(prompts.len());
         for p in prompts {
-            let tokens = self.tokenize(p)?;
-            unsafe {
-                sys::llama_batch_ext_clear(self.batch);
-                for (pos, &t) in tokens.iter().enumerate() {
-                    batch_push(
-                        self.batch,
-                        sys::llama_batch_ext_add_token(self.batch, 0, t),
-                        pos as i32,
-                    )?;
-                }
-                self.process()?;
-                out.push(self.pooled(0)?);
-            }
+            out.push(self.embed_text_one(p)?);
         }
         Ok(out)
     }
 
-    fn tokenize(&self, text: &str) -> Result<Vec<sys::llama_token>> {
+    fn tokenize_into(&mut self, text: &str) -> Result<()> {
         unsafe {
             let vocab = sys::llama_model_get_vocab(self.model);
             let guess = (text.len() / 2 + 16).min(N_CTX as usize + 16);
-            let mut tokens = vec![0; guess];
+            self.tok_buf.resize(guess, 0);
             let mut n = sys::llama_tokenize(
                 vocab,
                 text.as_ptr().cast(),
                 text.len() as i32,
-                tokens.as_mut_ptr(),
-                tokens.len() as i32,
+                self.tok_buf.as_mut_ptr(),
+                self.tok_buf.len() as i32,
                 true,
                 false,
             );
             if n < 0 {
-                tokens.resize((-n) as usize, 0);
+                self.tok_buf.resize((-n) as usize, 0);
                 n = sys::llama_tokenize(
                     vocab,
                     text.as_ptr().cast(),
                     text.len() as i32,
-                    tokens.as_mut_ptr(),
-                    tokens.len() as i32,
+                    self.tok_buf.as_mut_ptr(),
+                    self.tok_buf.len() as i32,
                     true,
                     false,
                 );
             }
             ensure!(n >= 0, "tokenize failed");
-            tokens.truncate(n as usize);
-            // ponytail: plain cut at the context size; callers chunk long text well below it.
-            tokens.truncate(N_CTX as usize);
-            Ok(tokens)
+            self.tok_buf.truncate((n as usize).min(N_CTX as usize));
+            Ok(())
         }
     }
 
@@ -341,21 +621,30 @@ impl Drop for Embedder {
     }
 }
 
-/// Forwards llama.cpp warnings and errors to tracing and drops its info chatter.
+/// Forwards llama.cpp warnings and errors to tracing (and info at debug level).
 unsafe extern "C" fn log(
     level: sys::ggml_log_level,
     text: *const std::os::raw::c_char,
     _: *mut std::os::raw::c_void,
 ) {
-    if level != sys::GGML_LOG_LEVEL_WARN && level != sys::GGML_LOG_LEVEL_ERROR {
+    if level != sys::GGML_LOG_LEVEL_WARN
+        && level != sys::GGML_LOG_LEVEL_ERROR
+        && !(level == sys::GGML_LOG_LEVEL_INFO
+            && tracing::enabled!(target: "llama", tracing::Level::DEBUG))
+    {
         return;
     }
     let msg = unsafe { CStr::from_ptr(text) }.to_string_lossy();
     let msg = msg.trim_end();
+    if msg.is_empty() {
+        return;
+    }
     if level == sys::GGML_LOG_LEVEL_ERROR {
         tracing::error!(target: "llama", "{msg}");
-    } else {
+    } else if level == sys::GGML_LOG_LEVEL_WARN {
         tracing::warn!(target: "llama", "{msg}");
+    } else {
+        tracing::debug!(target: "llama", "{msg}");
     }
 }
 
@@ -397,6 +686,28 @@ impl Drop for Chunks {
     fn drop(&mut self) {
         unsafe { sys::mtmd_input_chunks_free(self.0) }
     }
+}
+
+struct MtmdBatch(*mut sys::mtmd_batch);
+impl Drop for MtmdBatch {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { sys::mtmd_batch_free(self.0) }
+        }
+    }
+}
+
+struct EncodedMedia {
+    data: Vec<f32>,
+    spans: Vec<(usize, usize)>,
+}
+
+unsafe fn chunks_total_tokens(chunks: *const sys::mtmd_input_chunks) -> usize {
+    let mut total = 0usize;
+    for i in 0..sys::mtmd_input_chunks_size(chunks) {
+        total += sys::mtmd_input_chunk_get_n_tokens(sys::mtmd_input_chunks_get(chunks, i));
+    }
+    total
 }
 
 /// Gives the batch entry at `idx` its position and marks it for output.

@@ -59,13 +59,15 @@ pub fn run() -> Result<()> {
         }
     });
 
-    let vectors = Arc::new(RwLock::new(Store::open(&db, MODEL_ID)?.load_vectors()?));
-    let paths = PathList::new();
+    let vectors = Arc::new(RwLock::new(
+        Store::open(&db, MODEL_ID)?.load_vectors_cached(&db, true)?,
+    ));
+    let paths = PathList::new_cached(config::paths_cache_path());
     paths.refresh(&root);
     let indexer = index::spawn(root.clone(), db.clone(), embed.clone(), vectors.clone())?;
     let searcher = Searcher::new(&db, vectors.clone(), paths.clone())?;
-    let semantic_searcher = Searcher::new_light(&db, vectors.clone(), paths.clone())?;
-    let cli_searcher = Arc::new(Searcher::new_light(&db, vectors, paths.clone())?);
+    let semantic_searcher = Arc::new(Searcher::new_light(&db, vectors.clone(), paths.clone())?);
+    let cli_searcher = Arc::new(Searcher::new(&db, vectors.clone(), paths.clone())?);
     let latest_search = Arc::new(AtomicU64::new(0));
     let handles = UiHandles {
         db: db.clone(),
@@ -83,6 +85,7 @@ pub fn run() -> Result<()> {
         let ipc_proxy = proxy.clone();
         let ipc_status = status.clone();
         let ipc_searcher = cli_searcher.clone();
+        let ipc_vec_searcher = semantic_searcher.clone();
         let ipc_embed = embed.clone();
         let served = ipc::serve(listener, move |req| match req {
             Request::Toggle => {
@@ -95,7 +98,15 @@ pub fn run() -> Result<()> {
                 image,
                 audio,
                 limit,
-            } => match handle_cli_query(&ipc_searcher, &ipc_embed, &text, image, audio, limit) {
+            } => match handle_cli_query(
+                &ipc_searcher,
+                &ipc_vec_searcher,
+                &ipc_embed,
+                &text,
+                image,
+                audio,
+                limit,
+            ) {
                 Ok(hits) => json!({ "hits": hits }),
                 Err(e) => json!({ "error": format!("{e:#}") }),
             },
@@ -129,18 +140,13 @@ pub fn run() -> Result<()> {
         {
             let sem_slot = sem_slot.clone();
             let sem_proxy = proxy.clone();
+            let sem_searcher = semantic_searcher.clone();
             let sem_embed = embed.clone();
             let sem_latest = latest_search.clone();
             std::thread::Builder::new()
                 .name("semantic".into())
                 .spawn(move || {
-                    semantic_loop(
-                        sem_slot,
-                        sem_proxy,
-                        semantic_searcher,
-                        sem_embed,
-                        sem_latest,
-                    )
+                    semantic_loop(sem_slot, sem_proxy, sem_searcher, sem_embed, sem_latest)
                 })
                 .unwrap();
         }
@@ -152,8 +158,11 @@ pub fn run() -> Result<()> {
                     req_rx,
                     proxy,
                     searcher,
+                    semantic_searcher,
+                    cli_searcher,
                     embed,
                     paths,
+                    vectors,
                     root,
                     latest_search,
                     sem_slot,
@@ -175,16 +184,18 @@ fn status(progress: &Progress, embed: &EmbedService) -> Status {
 
 fn handle_cli_query(
     searcher: &Searcher,
+    vec_searcher: &Searcher,
     embed: &EmbedService,
     text: &str,
     image: Option<PathBuf>,
     audio: Option<PathBuf>,
     limit: usize,
 ) -> Result<Vec<crate::types::Hit>> {
-    let mut prompt = if text.trim().is_empty() {
+    let trimmed = text.trim();
+    let mut prompt = if trimmed.is_empty() {
         String::new()
     } else {
-        embed::query_prompt(text.trim())
+        embed::query_prompt(trimmed)
     };
     let mut media = Vec::new();
     if let Some(p) = image {
@@ -195,12 +206,42 @@ fn handle_cli_query(
         prompt.push_str(embed::marker());
         media.push(Media::File(p));
     }
-    let vector = if prompt.is_empty() {
-        None
-    } else {
-        Some(embed.embed(Priority::Query, prompt, media)?)
-    };
-    searcher.full(text, vector.as_deref(), Filter::All, limit)
+    // Run GPU query embedding, path fuzzy match and FTS5 keyword search concurrently.
+    let (path_hits, kw_hits, vec_hits) = std::thread::scope(|s| {
+        let h_path = s.spawn(|| {
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                searcher.match_paths(trimmed, Filter::All)
+            }
+        });
+        let h_kw = s.spawn(|| {
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                searcher.match_keyword(trimmed, Filter::All, false)
+            }
+        });
+        let vec_hits = if prompt.is_empty() {
+            Ok(Vec::new())
+        } else {
+            embed
+                .embed(Priority::Query, prompt, media)
+                .and_then(|v| vec_searcher.match_vectors(&v, Filter::All))
+        };
+        let path_hits = h_path.join().unwrap()?;
+        let kw_hits = h_kw.join().unwrap()?.unwrap_or_default();
+        let vec_hits = vec_hits?;
+        anyhow::Ok((path_hits, kw_hits, vec_hits))
+    })?;
+    searcher.materialize(
+        trimmed,
+        &path_hits,
+        &kw_hits,
+        &vec_hits,
+        limit,
+        Materialize::Full,
+    )
 }
 
 /// Runs semantic embedding and vector search off `search_loop` so model load/inference never
@@ -208,7 +249,7 @@ fn handle_cli_query(
 fn semantic_loop(
     slot: Arc<(Mutex<Option<SemanticJob>>, Condvar)>,
     proxy: UiSender,
-    searcher: Searcher,
+    searcher: Arc<Searcher>,
     embed: EmbedService,
     latest: Arc<AtomicU64>,
 ) {
@@ -304,8 +345,11 @@ fn search_loop(
     rx: Receiver<UiRequest>,
     proxy: UiSender,
     searcher: Searcher,
+    semantic_searcher: Arc<Searcher>,
+    cli_searcher: Arc<Searcher>,
     embed: EmbedService,
     paths: Arc<PathList>,
+    vectors: Arc<RwLock<crate::vectors::VectorIndex>>,
     root: PathBuf,
     latest: Arc<AtomicU64>,
     sem_slot: Arc<(Mutex<Option<SemanticJob>>, Condvar)>,
@@ -341,8 +385,18 @@ fn search_loop(
         }
         match req {
             UiRequest::Shown => {
+                paths.prefetch();
+                vectors.read().unwrap().prefetch();
                 paths.refresh(&root);
                 embed.preload();
+            }
+            UiRequest::Hidden => {
+                searcher.shrink_memory();
+                semantic_searcher.shrink_memory();
+                cli_searcher.shrink_memory();
+                paths.release_pages();
+                vectors.read().unwrap().release_pages();
+                config::trim_heap();
             }
             UiRequest::CaptureRegion => {
                 let proxy = proxy.clone();
@@ -410,7 +464,7 @@ fn search_loop(
                     }
                     // Pass 2: add FTS5 keyword matches while reusing Pass 1 path matches.
                     // Pass raw `text` so a trailing space marks the last word as complete.
-                    match searcher.match_keyword(&text, filter) {
+                    match searcher.match_keyword(&text, filter, true) {
                         Ok(Some(items)) => {
                             kw_hits = items;
                             if is_stale(id) || newer_search(&rx, &mut pending) {
@@ -444,21 +498,27 @@ fn search_loop(
                         Err(e) => send(UiEvent::Error(format!("search: {e}"))),
                     }
                 }
-                // Wait out the remainder of the typing pause measured from keystroke time.
-                let deadline = sent_at + DEBOUNCE;
+                // Skip the typing pause when the query vector is already cached (e.g. filter switches).
+                let cached = !trimmed.is_empty()
+                    && image.is_none()
+                    && audio.is_none()
+                    && embed.cached_query(&embed::query_prompt(&trimmed)).is_some();
                 let mut stale = is_stale(id);
-                while !stale {
-                    let wait = deadline.saturating_duration_since(Instant::now());
-                    if wait.is_zero() {
-                        break;
-                    }
-                    match rx.recv_timeout(wait) {
-                        Ok(r) => {
-                            stale = matches!(r, UiRequest::Search { .. });
-                            pending.push_back(r);
+                if !cached {
+                    let deadline = sent_at + DEBOUNCE;
+                    while !stale {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            break;
                         }
-                        Err(RecvTimeoutError::Disconnected) => return,
-                        Err(RecvTimeoutError::Timeout) => break,
+                        match rx.recv_timeout(wait) {
+                            Ok(r) => {
+                                stale = matches!(r, UiRequest::Search { .. });
+                                pending.push_back(r);
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
+                            Err(RecvTimeoutError::Timeout) => break,
+                        }
                     }
                 }
                 if stale || is_stale(id) || newer_search(&rx, &mut pending) {

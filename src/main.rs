@@ -20,6 +20,7 @@ mod worker;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -73,6 +74,7 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    config::configure_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -138,32 +140,54 @@ fn main() -> Result<()> {
                     return print_hits(&hits, json);
                 }
             }
-            query(
+            let res = query(
                 text,
                 image,
                 audio,
                 db.unwrap_or_else(config::db_path),
                 limit,
                 json,
-            )
+            );
+            exit_after_gpu(res)
         }
         Cmd::Index { root, db } => {
             let embed = start_embedder()?;
-            index::run_once(&root, &db.unwrap_or_else(config::db_path), &embed)
+            let res = index::run_once(&root, &db.unwrap_or_else(config::db_path), &embed);
+            embed.shutdown();
+            exit_after_gpu(res)
         }
         Cmd::Embed { prompt, media } => {
-            let (model, mmproj) = model::ensure()?;
-            let mut e = embed::Embedder::load(&model, &mmproj)?;
-            let media: Vec<_> = media.into_iter().map(embed::Media::File).collect();
-            let prompt = if prompt.is_empty() {
-                embed::marker().repeat(media.len())
-            } else {
-                prompt
-            };
-            println!("{}", serde_json::to_string(&e.embed(&prompt, &media)?)?);
-            Ok(())
+            let res = (|| -> Result<()> {
+                let (model, mmproj) = model::ensure()?;
+                let mut e = embed::Embedder::load(&model, &mmproj)?;
+                let media: Vec<_> = media.into_iter().map(embed::Media::File).collect();
+                let prompt = if prompt.is_empty() {
+                    embed::marker().repeat(media.len())
+                } else {
+                    prompt
+                };
+                println!("{}", serde_json::to_string(&e.embed(&prompt, &media)?)?);
+                Ok(())
+            })();
+            exit_after_gpu(res)
         }
     }
+}
+
+/// Exits after all Rust resources and stdio flush, skipping glibc's LIFO `atexit` handlers.
+/// `ggml-vulkan`'s static `vk_instance` registers before `dlopen`ed driver libraries, so
+/// `libGLX_nvidia` tears down while NVIDIA's background NVVM thread is still running.
+fn exit_after_gpu(res: Result<()>) -> ! {
+    let code = match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe { libc::_exit(code) }
 }
 
 fn start_embedder() -> Result<worker::EmbedService> {
@@ -181,7 +205,7 @@ fn query(
     json: bool,
 ) -> Result<()> {
     let store = store::Store::open_existing(&db, embed::MODEL_ID)?;
-    let vectors = Arc::new(RwLock::new(store.load_vectors()?));
+    let vectors = Arc::new(RwLock::new(store.load_vectors_cached(&db, false)?));
     let paths = paths::PathList::new();
     paths.set(store.file_states()?.into_keys().collect());
     let searcher = search::Searcher::new(&db, vectors, paths)?;
@@ -202,10 +226,14 @@ fn query(
         media.push(embed::Media::File(p));
     }
     let vector = if prompt.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(embed.embed(worker::Priority::Query, prompt, media)?)
+        embed
+            .embed(worker::Priority::Query, prompt, media)
+            .map(Some)
     };
+    embed.shutdown();
+    let vector = vector?;
     let hits = searcher.full(&text, vector.as_deref(), types::Filter::All, limit)?;
     print_hits(&hits, json)
 }

@@ -44,6 +44,20 @@ impl Kind {
             _ => Kind::Other,
         }
     }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Kind {
+        match v {
+            0 => Kind::Text,
+            1 => Kind::Code,
+            2 => Kind::Data,
+            3 => Kind::Pdf,
+            4 => Kind::Image,
+            5 => Kind::Audio,
+            6 => Kind::Video,
+            _ => Kind::Other,
+        }
+    }
 }
 
 /// The filter chips in the overlay.

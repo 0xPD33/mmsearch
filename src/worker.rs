@@ -3,14 +3,22 @@
 use crate::config::trim_heap;
 use crate::embed::{Embedder, Media};
 use anyhow::{anyhow, Result};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Idle unload after a user search or overlay preload.
+const UNLOAD_AFTER: Duration = Duration::from_secs(60);
+/// Idle unload after background-only indexing (inotify edits must not pin VRAM for minutes).
+const BG_UNLOAD_AFTER: Duration = Duration::from_secs(10);
+/// Unload the 530 MB multimodal projector (`mmproj`) independently after media work stops.
+const MEDIA_UNLOAD_AFTER: Duration = Duration::from_secs(20);
+/// Shrink an expanded >1024-token context (from videos or long audio) back to 1024 quickly.
+const CTX_SHRINK_AFTER: Duration = Duration::from_secs(5);
 const RETRY_LOAD_AFTER: Duration = Duration::from_secs(60);
+const QUERY_CACHE_CAP: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
@@ -22,6 +30,17 @@ pub enum Priority {
 enum Work {
     One(String, Vec<Media>),
     Texts(Vec<String>),
+    MediaBatch(Vec<(String, Vec<Media>)>),
+}
+
+impl Work {
+    fn uses_media(&self) -> bool {
+        match self {
+            Work::One(_, m) => !m.is_empty(),
+            Work::Texts(_) => false,
+            Work::MediaBatch(items) => items.iter().any(|(_, m)| !m.is_empty()),
+        }
+    }
 }
 
 struct Job {
@@ -58,12 +77,36 @@ struct State {
     latest_query: u64,
     preload: bool,
     unload: bool,
+    shutdown: bool,
     model: String,
+    /// Small LRU cache of recent text query embeddings so filter switches and repeat queries cost 0 ms.
+    query_cache: VecDeque<(String, Vec<f32>)>,
+}
+
+impl State {
+    fn cache_get(&mut self, prompt: &str) -> Option<Vec<f32>> {
+        let pos = self.query_cache.iter().position(|(p, _)| p == prompt)?;
+        let entry = self.query_cache.remove(pos)?;
+        let vec = entry.1.clone();
+        self.query_cache.push_front(entry);
+        Some(vec)
+    }
+
+    fn cache_put(&mut self, prompt: String, vec: Vec<f32>) {
+        if let Some(pos) = self.query_cache.iter().position(|(p, _)| p == &prompt) {
+            self.query_cache.remove(pos);
+        }
+        self.query_cache.push_front((prompt, vec));
+        while self.query_cache.len() > QUERY_CACHE_CAP {
+            self.query_cache.pop_back();
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct EmbedService {
     shared: Arc<(Mutex<State>, Condvar)>,
+    thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl EmbedService {
@@ -76,19 +119,49 @@ impl EmbedService {
             Condvar::new(),
         ));
         let s = shared.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("embedder".into())
             .spawn(move || run(s, model, mmproj))
             .unwrap();
-        EmbedService { shared }
+        EmbedService {
+            shared,
+            thread: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    /// Stops the embedder thread and drops its GPU/Vulkan resources before process exit.
+    pub fn shutdown(&self) {
+        {
+            let (m, cv) = &*self.shared;
+            m.lock().unwrap().shutdown = true;
+            cv.notify_one();
+        }
+        if let Some(h) = self.thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Returns a cached embedding for a text-only query prompt without waking the embedder.
+    pub fn cached_query(&self, prompt: &str) -> Option<Vec<f32>> {
+        self.shared.0.lock().unwrap().cache_get(prompt)
     }
 
     /// Embeds one input; blocks until done.
     pub fn embed(&self, prio: Priority, prompt: String, media: Vec<Media>) -> Result<Vec<f32>> {
+        if prio == Priority::Query && media.is_empty() {
+            if let Some(v) = self.cached_query(&prompt) {
+                return Ok(v);
+            }
+        }
+        let cache_key = (prio == Priority::Query && media.is_empty()).then(|| prompt.clone());
         let mut vecs = self
             .submit(prio, None, Work::One(prompt, media))?
             .ok_or_else(|| anyhow!("cancelled"))?;
-        Ok(vecs.remove(0))
+        let v = vecs.remove(0);
+        if let Some(key) = cache_key {
+            self.shared.0.lock().unwrap().cache_put(key, v.clone());
+        }
+        Ok(v)
     }
 
     /// Embeds an overlay search query. Returns `Ok(None)` if a newer query superseded `id`.
@@ -98,9 +171,19 @@ impl EmbedService {
         prompt: String,
         media: Vec<Media>,
     ) -> Result<Option<Vec<f32>>> {
-        Ok(self
+        if media.is_empty() {
+            if let Some(v) = self.cached_query(&prompt) {
+                return Ok(Some(v));
+            }
+        }
+        let cache_key = media.is_empty().then(|| prompt.clone());
+        let res = self
             .submit(Priority::Query, Some(id), Work::One(prompt, media))?
-            .map(|mut v| v.remove(0)))
+            .map(|mut v| v.remove(0));
+        if let (Some(key), Some(v)) = (cache_key, res.as_ref()) {
+            self.shared.0.lock().unwrap().cache_put(key, v.clone());
+        }
+        Ok(res)
     }
 
     /// Drops any queued query jobs older than `id`.
@@ -118,6 +201,19 @@ impl EmbedService {
             return Ok(Vec::new());
         }
         self.submit(prio, None, Work::Texts(prompts))?
+            .ok_or_else(|| anyhow!("cancelled"))
+    }
+
+    /// Embeds a batch of media inputs, encoding compatible images together via `mtmd_batch_encode`.
+    pub fn embed_media_batch(
+        &self,
+        prio: Priority,
+        items: Vec<(String, Vec<Media>)>,
+    ) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.submit(prio, None, Work::MediaBatch(items))?
             .ok_or_else(|| anyhow!("cancelled"))
     }
 
@@ -189,12 +285,21 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, model: PathBuf, mmproj: PathBuf) {
     let (m, cv) = &*shared;
     let mut embedder: Option<Embedder> = None;
     let mut last_used = Instant::now();
+    let mut last_query = Option::<Instant>::None;
+    let mut last_media = Instant::now();
+    let mut last_oversized = Instant::now();
     let mut failed_at: Option<(Instant, String)> = None;
 
     loop {
         let job = {
             let mut s = m.lock().unwrap();
             loop {
+                if s.shutdown {
+                    s.model = "unloaded".into();
+                    drop(s);
+                    drop(embedder);
+                    return;
+                }
                 if let Some(job) = s.queue.pop() {
                     if job.query_id.is_some_and(|id| id < s.latest_query) {
                         let _ = job.reply.send(Ok(None));
@@ -203,21 +308,71 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, model: PathBuf, mmproj: PathBuf) {
                     break Some(job);
                 }
                 // Clear the flag even when the model is loaded, or the next unload reloads at once.
-                if std::mem::take(&mut s.preload) && embedder.is_none() {
-                    break None;
+                if std::mem::take(&mut s.preload) {
+                    last_query = Some(Instant::now());
+                    if embedder.is_none() {
+                        break None;
+                    }
                 }
                 let asked = std::mem::take(&mut s.unload);
-                if embedder.is_some() && (asked || last_used.elapsed() >= UNLOAD_AFTER) {
+                let now = Instant::now();
+                let unload_timeout =
+                    if last_query.is_some_and(|t| now.duration_since(t) < UNLOAD_AFTER) {
+                        UNLOAD_AFTER
+                    } else {
+                        BG_UNLOAD_AFTER
+                    };
+                if embedder.is_some() && (asked || now.duration_since(last_used) >= unload_timeout)
+                {
                     s.model = "unloaded".into();
                     // Freeing the model takes a while; status calls must not wait on the lock.
                     drop(s);
                     embedder = None;
+                    last_query = None;
                     trim_heap();
                     tracing::info!("embedder unloaded");
                     s = m.lock().unwrap();
                     continue;
                 }
-                s = cv.wait_timeout(s, Duration::from_secs(30)).unwrap().0;
+                if let Some(e) = embedder.as_mut() {
+                    if e.is_ctx_oversized()
+                        && now.duration_since(last_oversized) >= CTX_SHRINK_AFTER
+                    {
+                        drop(s);
+                        if let Err(err) = e.shrink_ctx() {
+                            tracing::warn!("embedder context shrink failed: {err:#}");
+                        }
+                        trim_heap();
+                        s = m.lock().unwrap();
+                        continue;
+                    }
+                    if e.has_media_loaded() && now.duration_since(last_media) >= MEDIA_UNLOAD_AFTER
+                    {
+                        drop(s);
+                        e.unload_media();
+                        trim_heap();
+                        tracing::debug!("embedder mmproj unloaded");
+                        s = m.lock().unwrap();
+                        continue;
+                    }
+                    let mut wait = unload_timeout.saturating_sub(now.duration_since(last_used));
+                    if e.is_ctx_oversized() {
+                        wait = wait.min(
+                            CTX_SHRINK_AFTER.saturating_sub(now.duration_since(last_oversized)),
+                        );
+                    }
+                    if e.has_media_loaded() {
+                        wait = wait
+                            .min(MEDIA_UNLOAD_AFTER.saturating_sub(now.duration_since(last_media)));
+                    }
+                    s = cv
+                        .wait_timeout(s, wait.max(Duration::from_millis(50)))
+                        .unwrap()
+                        .0;
+                } else {
+                    // Sleep with zero periodic wakeups while unloaded.
+                    s = cv.wait(s).unwrap();
+                }
             }
         };
 
@@ -242,9 +397,13 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, model: PathBuf, mmproj: PathBuf) {
                 }
             }
         }
-        last_used = Instant::now();
+        let now = Instant::now();
+        last_used = now;
 
         let Some(job) = job else { continue };
+        if job.prio == Priority::Query {
+            last_query = Some(now);
+        }
         // A newer query may have arrived while the model loaded; skip wasted GPU work.
         if let Some(id) = job.query_id {
             if id < m.lock().unwrap().latest_query {
@@ -252,14 +411,26 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, model: PathBuf, mmproj: PathBuf) {
                 continue;
             }
         }
+        let used_media = job.work.uses_media();
         let result = match (&mut embedder, &failed_at) {
-            (Some(e), _) => match job.work {
-                Work::One(prompt, media) => e.embed(&prompt, &media).map(|v| Some(vec![v])),
-                Work::Texts(prompts) => e.embed_texts(&prompts).map(Some),
-            },
+            (Some(e), _) => {
+                let res = match job.work {
+                    Work::One(prompt, media) => e.embed(&prompt, &media).map(|v| Some(vec![v])),
+                    Work::Texts(prompts) => e.embed_texts(&prompts).map(Some),
+                    Work::MediaBatch(items) => e.embed_media_batch(&items).map(Some),
+                };
+                if used_media {
+                    last_media = Instant::now();
+                }
+                if e.is_ctx_oversized() {
+                    last_oversized = Instant::now();
+                }
+                res
+            }
             (None, Some((_, reason))) => Err(anyhow!("model unavailable: {reason}")),
             (None, None) => Err(anyhow!("model unavailable")),
         };
+        last_used = Instant::now();
         let _ = job.reply.send(result);
     }
 }

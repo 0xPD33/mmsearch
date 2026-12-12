@@ -2,7 +2,6 @@
 
 use crate::paths::PathList;
 use crate::store::Store;
-use crate::tiers::kind_of;
 use crate::types::{Filter, Hit, Kind};
 use crate::vectors::VectorIndex;
 use anyhow::Result;
@@ -20,13 +19,16 @@ const SNIPPET_CHARS: usize = 160;
 const PREVIEW_CHARS: usize = 2000;
 /// Path-only hits beyond this rank skip `first_text` lookups so Pass 1 stays fast.
 const PATH_SNIPPET_LIMIT: usize = 20;
+/// In the overlay, eager row snippets are fetched for the top 40 hits (~6 screens) in one batch
+/// instead of reading 200-400 random chunk rows from SQLite on every keystroke.
+const OVERLAY_SNIPPET_LIMIT: usize = 40;
 
 /// Controls how much chunk text `Searcher::materialize` loads from SQLite.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Materialize {
     /// Pass 1 (paths only): no preview text and bounded first-line snippets.
     PathsOnly,
-    /// Overlay passes 2 and 3: snippets for matched chunks and top path hits; lazy previews.
+    /// Overlay passes 2 and 3: batched snippets for top rows; lazy previews.
     Overlay,
     /// CLI `mmsearch query`: full snippets and previews for every returned hit.
     Full,
@@ -99,34 +101,34 @@ impl Searcher {
         self.interrupt.clone()
     }
 
-    /// Runs the fuzzy path matcher once.
+    pub fn shrink_memory(&self) {
+        self.store.lock().unwrap().shrink_memory();
+    }
+
+    /// Runs the fuzzy path matcher once. `PathList` already stores kinds and pre-filters by
+    /// `filter`, so this needs zero SQLite queries.
     pub fn match_paths(&self, text: &str, filter: Filter) -> Result<Vec<MatchItem>> {
-        let raw = self.paths.search(text, PER_LIST);
-        if raw.is_empty() {
-            return Ok(Vec::new());
-        }
-        let store = self.store.lock().unwrap();
-        let mut out = Vec::with_capacity(raw.len());
-        for path in raw {
-            let row = store.file_by_path(&path)?;
-            let kind = row.as_ref().map_or_else(|| kind_of(&path), |r| r.kind);
-            if !filter.accepts(kind) {
-                continue;
-            }
-            out.push(MatchItem {
+        let raw = self.paths.search(text, filter, PER_LIST);
+        Ok(raw
+            .into_iter()
+            .map(|(path, kind)| MatchItem {
                 path,
                 kind,
-                file_id: row.map(|r| r.id),
+                file_id: None,
                 chunk_id: None,
-            });
-        }
-        Ok(out)
+            })
+            .collect())
     }
 
     /// Runs the FTS5 keyword matcher once. Returns `Ok(None)` when interrupted by a newer query.
-    pub fn match_keyword(&self, text: &str, filter: Filter) -> Result<Option<Vec<MatchItem>>> {
+    pub fn match_keyword(
+        &self,
+        text: &str,
+        filter: Filter,
+        prefix_last: bool,
+    ) -> Result<Option<Vec<MatchItem>>> {
         let store = self.store.lock().unwrap();
-        let Some(rows) = store.fts(text, PER_LIST)? else {
+        let Some(rows) = store.fts(text, PER_LIST, prefix_last)? else {
             return Ok(None);
         };
         let mut out = Vec::with_capacity(rows.len());
@@ -144,7 +146,7 @@ impl Searcher {
         Ok(Some(out))
     }
 
-    /// Runs the in-RAM vector scan once. Drops the `VectorIndex` read lock before SQLite lookups.
+    /// Runs the in-RAM/mmap vector scan once and resolves file rows in one batched SQLite query.
     pub fn match_vectors(&self, vector: &[f32], filter: Filter) -> Result<Vec<MatchItem>> {
         let raw = {
             let guard = self.vectors.read().unwrap();
@@ -153,15 +155,18 @@ impl Searcher {
         if raw.is_empty() {
             return Ok(Vec::new());
         }
-        let store = self.store.lock().unwrap();
+        let mut ids: Vec<i64> = raw.iter().map(|&(_, fid, _)| fid).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let files = self.store.lock().unwrap().files_by_ids(&ids)?;
         let mut out = Vec::with_capacity(raw.len());
         for (chunk_id, file_id, _) in raw {
-            if let Some(f) = store.file(file_id)? {
+            if let Some(f) = files.get(&file_id) {
                 if !filter.accepts(f.kind) {
                     continue;
                 }
                 out.push(MatchItem {
-                    path: f.path,
+                    path: f.path.clone(),
                     kind: f.kind,
                     file_id: Some(f.id),
                     chunk_id: Some(chunk_id),
@@ -200,6 +205,9 @@ impl Searcher {
                     keyword_chunk: false,
                 });
                 c.score += 1.0 / (RRF_K + rank as f32);
+                if c.file_id.is_none() && item.file_id.is_some() {
+                    c.file_id = item.file_id;
+                }
                 if item.chunk_id.is_some() && !c.keyword_chunk {
                     c.chunk = item.chunk_id;
                     c.keyword_chunk = is_keyword;
@@ -214,12 +222,11 @@ impl Searcher {
         let mut ranked: Vec<_> = cands.into_iter().collect();
         ranked.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
 
-        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-        let store = self.store.lock().unwrap();
-        let mut hits = Vec::with_capacity(ranked.len().min(limit));
-        let mut lower_buf = String::new();
+        // Stat surviving files first (bounded to `limit`) before touching SQLite.
+        let mut live: Vec<(PathBuf, Cand, Option<i64>)> =
+            Vec::with_capacity(ranked.len().min(limit));
         for (path, c) in ranked {
-            if hits.len() >= limit {
+            if live.len() >= limit {
                 break;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -230,23 +237,56 @@ impl Searcher {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
+            live.push((path, c, modified));
+        }
 
-            let want_body = has_text(c.kind)
+        // Batch-fetch chunk texts for the hits that need snippets/previews.
+        let want_body = |idx: usize, c: &Cand| {
+            has_text(c.kind)
                 && match mode {
                     Materialize::Full => true,
-                    Materialize::Overlay => c.chunk.is_some() || hits.len() < PATH_SNIPPET_LIMIT,
-                    Materialize::PathsOnly => hits.len() < PATH_SNIPPET_LIMIT,
-                };
-            let body = if want_body {
-                let direct = match c.chunk {
-                    Some(chunk) => store.chunk_text(chunk)?,
-                    None => None,
-                };
-                match (direct, c.file_id) {
-                    (None, Some(id)) => store.first_text(id)?,
-                    (b, _) => b,
+                    Materialize::Overlay => {
+                        (c.chunk.is_some() && idx < OVERLAY_SNIPPET_LIMIT)
+                            || idx < PATH_SNIPPET_LIMIT
+                    }
+                    Materialize::PathsOnly => idx < PATH_SNIPPET_LIMIT,
+                }
+        };
+        let mut chunk_ids: Vec<i64> = live
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, c, _))| want_body(i, c).then_some(c.chunk).flatten())
+            .collect();
+        chunk_ids.sort_unstable();
+        chunk_ids.dedup();
+
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        let store = self.store.lock().unwrap();
+        let mut texts = store.chunk_texts(&chunk_ids)?;
+        let mut hits = Vec::with_capacity(live.len());
+        let mut lower_buf = String::new();
+        for (idx, (path, mut c, modified)) in live.into_iter().enumerate() {
+            let body = if want_body(idx, &c) {
+                let direct = c.chunk.and_then(|cid| texts.remove(&cid));
+                if direct.is_some() {
+                    direct
+                } else {
+                    if c.file_id.is_none() {
+                        if let Some(row) = store.file_by_path(&path)? {
+                            c.file_id = Some(row.id);
+                        }
+                    }
+                    match c.file_id {
+                        Some(id) => store.first_text(id)?,
+                        None => None,
+                    }
                 }
             } else {
+                if mode == Materialize::Overlay && c.kind == Kind::Pdf && c.file_id.is_none() {
+                    if let Some(row) = store.file_by_path(&path)? {
+                        c.file_id = Some(row.id);
+                    }
+                }
                 None
             };
 
@@ -272,7 +312,7 @@ impl Searcher {
         Ok(hits)
     }
 
-    /// All three matchers in one call, for CLI `mmsearch query`.
+    /// All three matchers in one call, for CLI `mmsearch query`, running path/keyword/vector in parallel.
     pub fn full(
         &self,
         text: &str,
@@ -281,15 +321,35 @@ impl Searcher {
         limit: usize,
     ) -> Result<Vec<Hit>> {
         let t0 = std::time::Instant::now();
-        let path_hits = self.match_paths(text, filter)?;
-        let path_t = t0.elapsed();
-        let kw_hits = self.match_keyword(text, filter)?.unwrap_or_default();
-        let fts_t = t0.elapsed();
-        let vec_hits = match vector {
-            Some(v) => self.match_vectors(v, filter)?,
-            None => Vec::new(),
-        };
-        let vec_t = t0.elapsed();
+        let (path_hits, path_t, kw_hits, kw_t, vec_hits, vec_t) = std::thread::scope(|s| {
+            let h_path = s.spawn(|| {
+                let t = std::time::Instant::now();
+                let r = self.match_paths(text, filter);
+                (r, t.elapsed())
+            });
+            let h_kw = s.spawn(|| {
+                let t = std::time::Instant::now();
+                let r = self.match_keyword(text, filter, false);
+                (r, t.elapsed())
+            });
+            let tv = std::time::Instant::now();
+            let vec_res = match vector {
+                Some(v) => self.match_vectors(v, filter),
+                None => Ok(Vec::new()),
+            };
+            let vec_t = tv.elapsed();
+            let (path_res, path_t) = h_path.join().unwrap();
+            let (kw_res, kw_t) = h_kw.join().unwrap();
+            anyhow::Ok((
+                path_res?,
+                path_t,
+                kw_res?.unwrap_or_default(),
+                kw_t,
+                vec_res?,
+                vec_t,
+            ))
+        })?;
+        let match_t = t0.elapsed();
         let hits = self.materialize(
             text,
             &path_hits,
@@ -299,7 +359,7 @@ impl Searcher {
             Materialize::Full,
         )?;
         tracing::debug!(
-            "search times, cumulative: path {path_t:?}, keyword {fts_t:?}, vector {vec_t:?}, rows {:?} ({} hits)",
+            "search times: path {path_t:?}, keyword {kw_t:?}, vector {vec_t:?}, parallel {match_t:?}, total {:?} ({} hits)",
             t0.elapsed(),
             hits.len()
         );

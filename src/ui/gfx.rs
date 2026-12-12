@@ -451,6 +451,16 @@ impl Gfx {
         );
     }
 
+    pub fn clear_text_cache(&mut self) {
+        self.texts.clear();
+        self.texts.shrink_to_fit();
+        self.instances.clear();
+        if self.instances.capacity() > 256 {
+            self.instances.shrink_to_fit();
+        }
+        self.atlas.trim();
+    }
+
     fn evict_old_texts(&mut self, keep_since: u64) {
         if self.texts.len() <= MAX_CACHED_TEXTS {
             return;

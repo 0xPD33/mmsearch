@@ -67,8 +67,10 @@ pub enum UiRequest {
         filter: Filter,
         sent_at: Instant,
     },
-    /// The overlay opened: refresh the path list and preload the model.
+    /// The overlay opened: prefetch caches, refresh the path list and preload the model.
     Shown,
+    /// The overlay closed: release transient search/cache pages to drop idle RSS.
+    Hidden,
     /// Ctrl+S: the overlay is hidden; the daemon runs the region capture and sends ImageChip.
     CaptureRegion,
 }

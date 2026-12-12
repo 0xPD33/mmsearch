@@ -33,6 +33,11 @@ const LIVE_BURST: usize = 64;
 const TEXTS_PER_JOB: usize = 16;
 /// Max text/code/data backlog files grouped into one embedding + SQLite transaction.
 const TEXT_BATCH_FILES: usize = 8;
+/// Max image backlog files decoded in parallel and batched through `mtmd_batch_encode`.
+const IMAGE_BATCH_FILES: usize = 8;
+const IMAGE_EXTRACT_THREADS: usize = 4;
+/// Flush `vectors.bin` when live/backlog deltas grow this large (and always on idle).
+const VECTOR_FLUSH_DELTA: usize = 256;
 /// Parallel walker threads for startup reconcile.
 const WALK_THREADS: usize = 4;
 
@@ -104,8 +109,6 @@ struct Indexer {
     embed: EmbedService,
     vectors: Arc<RwLock<VectorIndex>>,
     progress: Arc<Progress>,
-    /// (mtime, size) of every content-tier row, keyed by path relative to `root` to save RAM.
-    states: HashMap<Box<Path>, (i64, i64)>,
     backlog: VecDeque<PathBuf>,
     /// The paths still in `backlog`; a popped path that is not here was handled already.
     queued: HashSet<PathBuf>,
@@ -206,7 +209,6 @@ impl Indexer {
             embed,
             vectors,
             progress,
-            states: HashMap::new(),
             backlog: VecDeque::new(),
             queued: HashSet::new(),
             total: 0,
@@ -214,25 +216,24 @@ impl Indexer {
         }
     }
 
-    fn state_key<'a>(&self, path: &'a Path) -> &'a Path {
-        path.strip_prefix(&self.root).unwrap_or(path)
-    }
-
     fn has_state(&self, path: &Path) -> bool {
-        self.states.contains_key(self.state_key(path))
+        self.store.file_state(path).ok().flatten().is_some()
     }
 
-    fn get_state(&self, path: &Path) -> Option<&(i64, i64)> {
-        self.states.get(self.state_key(path))
+    fn get_state(&self, path: &Path) -> Option<(i64, i64)> {
+        self.store.file_state(path).ok().flatten()
     }
 
-    fn put_state(&mut self, path: &Path, sig: (i64, i64)) {
-        let key: Box<Path> = self.state_key(path).into();
-        self.states.insert(key, sig);
-    }
-
-    fn drop_state(&mut self, path: &Path) {
-        self.states.remove(self.state_key(path));
+    fn flush_vectors_if_dirty(&self) {
+        let dirty = self.vectors.read().unwrap().is_dirty();
+        if !dirty {
+            return;
+        }
+        if let Ok(stamp) = self.store.vector_stamp() {
+            if let Err(e) = self.vectors.write().unwrap().flush_cache(stamp) {
+                tracing::warn!("flushing vectors cache: {e:#}");
+            }
+        }
     }
 
     /// Drops front backlog items that were already handled via the live queue.
@@ -326,18 +327,15 @@ impl Indexer {
         let dirs = Arc::try_unwrap(dirs).unwrap().into_inner().unwrap();
         let found = Arc::try_unwrap(found).unwrap().into_inner().unwrap();
 
-        // Move surviving entries from `old_states` into `new_states` so no separate `seen` set is needed.
-        let mut new_states: HashMap<Box<Path>, (i64, i64)> = HashMap::with_capacity(found.len());
         self.total = found.len();
         for (path, sig) in found {
-            let rel = self.state_key(&path);
-            match old_states.remove_entry(rel) {
-                Some((k, old_sig)) => {
+            let rel = path.strip_prefix(&self.root).unwrap_or(&path);
+            match old_states.remove(rel) {
+                Some(old_sig) => {
                     if old_sig != sig {
                         self.queued.insert(path.clone());
                         self.backlog.push_back(path);
                     }
-                    new_states.insert(k, old_sig);
                 }
                 None => {
                     self.queued.insert(path.clone());
@@ -345,12 +343,18 @@ impl Indexer {
                 }
             }
         }
-        self.states = new_states;
 
-        // Media first: photo search is the main use, and text is the bulk of a home.
+        // Group by kind so media runs first (images batched together, videos together without
+        // resizing ctx back and forth), then text/PDF, then code/data after mmproj unloads.
         self.backlog
             .make_contiguous()
-            .sort_by_key(|p| !matches!(tiers::kind_of(p), Kind::Image | Kind::Video | Kind::Audio));
+            .sort_by_key(|p| match tiers::kind_of(p) {
+                Kind::Image => 0u8,
+                Kind::Audio => 1,
+                Kind::Video => 2,
+                Kind::Text | Kind::Pdf => 3,
+                Kind::Code | Kind::Data | Kind::Other => 4,
+            });
 
         // Anything left in `old_states` no longer exists in the content tier.
         let gone: Vec<PathBuf> = old_states
@@ -361,6 +365,7 @@ impl Indexer {
             self.remove_batch(&gone)?;
             self.store.reclaim_pages(4096);
         }
+        self.store.shrink_memory();
         self.sync_progress();
         trim_heap();
         Ok(dirs)
@@ -376,13 +381,10 @@ impl Indexer {
 
     /// Drops the rows of every file under the given directories in one transaction + vector pass.
     fn remove_trees(&mut self, dirs: &[PathBuf]) -> Result<()> {
-        let rel_dirs: Vec<&Path> = dirs.iter().map(|d| self.state_key(d)).collect();
-        let under: Vec<PathBuf> = self
-            .states
-            .keys()
-            .filter(|rel| rel_dirs.iter().any(|d| rel.starts_with(d)))
-            .map(|rel| self.root.join(rel))
-            .collect();
+        let mut under = Vec::new();
+        for d in dirs {
+            under.extend(self.store.files_under(d)?);
+        }
         if !under.is_empty() {
             self.remove_batch(&under)?;
             self.store.reclaim_pages(4096);
@@ -407,7 +409,6 @@ impl Indexer {
         if let Some(id) = self.store.delete_file(path)? {
             self.vectors.write().unwrap().remove_file(id);
         }
-        self.drop_state(path);
         Ok(())
     }
 
@@ -417,20 +418,198 @@ impl Indexer {
             let ids: HashSet<i64> = deleted.into_iter().collect();
             self.vectors.write().unwrap().remove_files(&ids);
         }
-        for p in paths {
-            self.drop_state(p);
-        }
         Ok(())
     }
 
-    /// Advances the backlog by either one media/PDF file or a packed batch of text/code/data files.
+    /// Decodes up to `IMAGE_BATCH_FILES` images in parallel, batches compatible vision chunks
+    /// through `mtmd_batch_encode`, and commits them in one SQLite transaction.
+    fn step_backlog_images(&mut self) -> Result<(usize, usize, usize, bool)> {
+        let mut cands: Vec<(PathBuf, (i64, i64), bool)> = Vec::with_capacity(IMAGE_BATCH_FILES);
+        while cands.len() < IMAGE_BATCH_FILES {
+            self.prune_backlog_front();
+            let Some(next) = self.backlog.front() else {
+                break;
+            };
+            if tiers::kind_of(next) != Kind::Image {
+                break;
+            }
+            let path = self.backlog.pop_front().unwrap();
+            let counted = self.has_state(&path) || self.queued.contains(&path);
+            let md = match std::fs::symlink_metadata(&path) {
+                Ok(md) if md.is_file() => md,
+                _ => {
+                    let _ = self.remove(&path);
+                    self.queued.remove(&path);
+                    self.total = self.total.saturating_sub(counted as usize);
+                    continue;
+                }
+            };
+            if tiers::skip_content(&path) {
+                self.queued.remove(&path);
+                continue;
+            }
+            let sig = signature(&md);
+            if self.get_state(&path) == Some(sig) {
+                self.queued.remove(&path);
+                continue;
+            }
+            cands.push((path, sig, counted));
+        }
+        if cands.is_empty() {
+            self.sync_progress();
+            return Ok((0, 0, 0, false));
+        }
+
+        let _ = std::fs::write(&self.inflight, cands[0].0.as_os_str().as_bytes());
+        let root = &self.root;
+        let results: Vec<Result<Vec<Piece>>> = if cands.len() == 1 {
+            vec![extract::extract(root, &cands[0].0, Kind::Image)]
+        } else {
+            let n_workers = IMAGE_EXTRACT_THREADS.min(cands.len());
+            let next_idx = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<Result<Vec<Piece>>>>> =
+                (0..cands.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|sc| {
+                for _ in 0..n_workers {
+                    sc.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= cands.len() {
+                            break;
+                        }
+                        let res = extract::extract(root, &cands[i].0, Kind::Image);
+                        *slots[i].lock().unwrap() = Some(res);
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().unwrap())
+                .collect()
+        };
+        let _ = std::fs::remove_file(&self.inflight);
+
+        let mut errors = 0usize;
+        let mut ready: Vec<ExtractedFile> = Vec::with_capacity(cands.len());
+        let mut embed_items = Vec::new();
+        for ((path, sig, counted), res) in cands.into_iter().zip(results) {
+            match res {
+                Ok(pieces) => {
+                    for p in &pieces {
+                        if let Some((prompt, media)) = &p.embed {
+                            embed_items.push((prompt.clone(), media.clone()));
+                        }
+                    }
+                    ready.push(ExtractedFile {
+                        path,
+                        kind: Kind::Image,
+                        sig,
+                        counted,
+                        pieces,
+                    });
+                }
+                Err(e) => {
+                    let _ = self.fail(&path, Kind::Image, sig, &format!("{e:#}"));
+                    self.queued.remove(&path);
+                    errors += 1;
+                }
+            }
+        }
+        if ready.is_empty() {
+            self.sync_progress();
+            return Ok((0, 0, errors, false));
+        }
+
+        let vecs = if embed_items.is_empty() {
+            Vec::new()
+        } else {
+            let _ = std::fs::write(&self.inflight, ready[0].path.as_os_str().as_bytes());
+            let res = self.embed.embed_media_batch(Priority::Backlog, embed_items);
+            let _ = std::fs::remove_file(&self.inflight);
+            match res {
+                Ok(v) => v,
+                Err(e) if model_down(&e) => {
+                    for f in ready.into_iter().rev() {
+                        self.backlog.push_front(f.path);
+                    }
+                    self.sync_progress();
+                    return Ok((0, 0, errors, true));
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    for f in ready {
+                        let _ = self.fail(&f.path, f.kind, (0, f.sig.1), &msg);
+                        self.queued.remove(&f.path);
+                        errors += 1;
+                    }
+                    self.sync_progress();
+                    return Ok((0, 0, errors, false));
+                }
+            }
+        };
+
+        let mut vec_iter = vecs.into_iter();
+        let mut built: Vec<BuiltFile> = Vec::with_capacity(ready.len());
+        let mut total_chunks = 0usize;
+        for f in ready {
+            let mut chunks = Vec::with_capacity(f.pieces.len());
+            for p in f.pieces {
+                let vec = p.embed.and_then(|_| vec_iter.next());
+                chunks.push(NewChunk { text: p.fts, vec });
+            }
+            total_chunks += chunks.len();
+            built.push(BuiltFile {
+                path: f.path,
+                kind: f.kind,
+                sig: f.sig,
+                counted: f.counted,
+                chunks,
+            });
+        }
+        let refs: Vec<(&Path, Kind, i64, i64, &[NewChunk])> = built
+            .iter()
+            .map(|b| {
+                (
+                    b.path.as_path(),
+                    b.kind,
+                    b.sig.0,
+                    b.sig.1,
+                    b.chunks.as_slice(),
+                )
+            })
+            .collect();
+        let written = self.store.replace_files(&refs)?;
+        {
+            let mut vectors = self.vectors.write().unwrap();
+            for (b, (file_id, ids)) in built.iter().zip(&written) {
+                vectors.remove_file(*file_id);
+                for (chunk, &id) in b.chunks.iter().zip(ids) {
+                    if let Some(v) = &chunk.vec {
+                        vectors.insert(id, *file_id, b.kind, v);
+                    }
+                }
+            }
+        }
+        let indexed_files = built.len();
+        for b in built {
+            self.total += !b.counted as usize;
+            self.queued.remove(&b.path);
+        }
+        self.sync_progress();
+        Ok((indexed_files, total_chunks, errors, false))
+    }
+
+    /// Advances the backlog by a parallel image batch, a text/code/data batch, or one video/audio/PDF.
     /// Returns `(indexed_files, chunks, errors, model_down)`.
     fn step_backlog(&mut self) -> Result<(usize, usize, usize, bool)> {
         self.prune_backlog_front();
         let Some(first) = self.backlog.front() else {
             return Ok((0, 0, 0, false));
         };
-        if !is_batchable_text(tiers::kind_of(first)) {
+        let first_kind = tiers::kind_of(first);
+        if first_kind == Kind::Image {
+            return self.step_backlog_images();
+        }
+        if !is_batchable_text(first_kind) {
             let path = self.backlog.pop_front().unwrap();
             return match self.process(&path, Priority::Backlog) {
                 Ok(Outcome::Indexed(n)) => Ok((1, n, 0, false)),
@@ -479,7 +658,7 @@ impl Indexer {
                 continue;
             }
             let sig = signature(&md);
-            if self.get_state(&path) == Some(&sig) {
+            if self.get_state(&path) == Some(sig) {
                 self.queued.remove(&path);
                 continue;
             }
@@ -599,7 +778,6 @@ impl Indexer {
         let indexed_files = built.len();
         for b in built {
             self.total += !b.counted as usize;
-            self.put_state(&b.path, b.sig);
             self.queued.remove(&b.path);
         }
         self.sync_progress();
@@ -634,7 +812,7 @@ impl Indexer {
             return Ok(Outcome::Unchanged);
         }
         let sig = signature(&md);
-        if self.get_state(path) == Some(&sig) {
+        if self.get_state(path) == Some(sig) {
             return Ok(Outcome::Unchanged);
         }
         self.total += !counted as usize;
@@ -680,7 +858,6 @@ impl Indexer {
                 }
             }
         }
-        self.put_state(path, (mtime, size));
         Ok(())
     }
 
@@ -688,7 +865,6 @@ impl Indexer {
         tracing::warn!("{}: {error}", path.display());
         let id = self.store.set_error(path, kind, sig.0, sig.1, error)?;
         self.vectors.write().unwrap().remove_file(id);
-        self.put_state(path, sig);
         Ok(Outcome::Failed)
     }
 }
@@ -739,16 +915,18 @@ fn embed_pieces(
 }
 
 /// The non-recursive inotify watches. A recursive watch on $HOME would exhaust the watch limit.
+/// Keys are stored relative to `root` to save RAM across tens of thousands of watched directories.
 struct Watch {
     watcher: RecommendedWatcher,
-    watched: HashSet<PathBuf>,
+    watched: HashSet<Box<Path>>,
     warned: bool,
 }
 
 impl Watch {
     /// Returns true if `dir` was not watched yet.
-    fn add_dir(&mut self, dir: &Path) -> bool {
-        if !self.watched.insert(dir.to_path_buf()) {
+    fn add_dir(&mut self, root: &Path, dir: &Path) -> bool {
+        let rel: Box<Path> = dir.strip_prefix(root).unwrap_or(dir).into();
+        if !self.watched.insert(rel) {
             return false;
         }
         if let Err(e) = self.watcher.watch(dir, RecursiveMode::NonRecursive) {
@@ -763,7 +941,7 @@ impl Watch {
     /// Watches a new directory and the content-tier directories below it. Files already inside
     /// go to `pending`, because they may have arrived before the watch.
     fn add_tree(&mut self, root: &Path, dir: &Path, pending: &mut HashMap<PathBuf, Instant>) {
-        if !self.add_dir(dir) {
+        if !self.add_dir(root, dir) {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -816,8 +994,13 @@ impl Watch {
                 Ok(m) if m.is_dir() => self.add_tree(root, &path, pending),
                 // A watched directory that is gone (deleted or moved away): forget its watches,
                 // so that a new directory at the same path is watched again, and drop its rows.
-                Err(_) if self.watched.contains(&path) => {
-                    self.watched.retain(|d| !d.starts_with(&path));
+                Err(_)
+                    if self
+                        .watched
+                        .contains(path.strip_prefix(root).unwrap_or(&path)) =>
+                {
+                    let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+                    self.watched.retain(|d| !d.starts_with(&rel));
                     let _ = self.watcher.unwatch(&path);
                     gone.push(path);
                 }
@@ -858,9 +1041,15 @@ fn daemon_loop(mut ix: Indexer) -> Result<()> {
     let dirs = ix.reconcile()?;
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let root = ix.root.clone();
+    watch.watched.reserve(dirs.len());
     for d in &dirs {
-        watch.add_dir(d);
+        watch.add_dir(&root, d);
     }
+    drop(dirs);
+    watch.watched.shrink_to_fit();
+    ix.flush_vectors_if_dirty();
+    ix.store.shrink_memory();
+    trim_heap();
     tracing::info!(
         "indexer ready: {} files, {} in the backlog, {} directories watched",
         ix.total,
@@ -871,6 +1060,7 @@ fn daemon_loop(mut ix: Indexer) -> Result<()> {
     let mut model_wait: Option<Instant> = None;
     let mut gone = Vec::new();
     let mut paused = false;
+    let mut idled = false;
     loop {
         let mut busy = false;
 
@@ -927,11 +1117,8 @@ fn daemon_loop(mut ix: Indexer) -> Result<()> {
             model_wait = None;
         }
         ix.prune_backlog_front();
-        let ph = phase(
-            ix.backlog.is_empty() && pending.is_empty(),
-            model_wait,
-            gate,
-        );
+        let queue_empty = ix.backlog.is_empty() && pending.is_empty();
+        let ph = phase(queue_empty, model_wait, gate);
         let run = ph == "indexing";
         *ix.progress.phase.lock().unwrap() = ph;
         if run && !ix.backlog.is_empty() {
@@ -945,11 +1132,33 @@ fn daemon_loop(mut ix: Indexer) -> Result<()> {
             }
         }
 
+        if ix.vectors.read().unwrap().delta_len() >= VECTOR_FLUSH_DELTA {
+            ix.flush_vectors_if_dirty();
+        }
+
         if !busy {
             ix.shrink_if_empty();
-            if let Ok(ev) = ev_rx.recv_timeout(POLL) {
-                watch.on_event(&root, ev, &mut pending, &mut gone);
+            if queue_empty && model_wait.is_none() {
+                if !idled {
+                    ix.flush_vectors_if_dirty();
+                    ix.store.checkpoint_passive();
+                    ix.store.shrink_memory();
+                    trim_heap();
+                    idled = true;
+                }
+                // Block with zero periodic wakeups until inotify delivers a filesystem event.
+                match ev_rx.recv() {
+                    Ok(ev) => watch.on_event(&root, ev, &mut pending, &mut gone),
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                idled = false;
+                if let Ok(ev) = ev_rx.recv_timeout(POLL) {
+                    watch.on_event(&root, ev, &mut pending, &mut gone);
+                }
             }
+        } else {
+            idled = false;
         }
     }
 }

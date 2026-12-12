@@ -5,6 +5,7 @@ use super::field::Field;
 use super::gfx::{Gfx, Target, Tex};
 use super::voice::Recorder;
 use super::{UiEvent, UiHandles, UiRequest, UiSender};
+use crate::config::trim_heap;
 use crate::embed::MODEL_ID;
 use crate::store::Store;
 use crate::thumbs;
@@ -39,7 +40,9 @@ const CHIP_EDGE: u32 = 1536;
 /// Twice the row thumbnail size, for HiDPI outputs.
 const ROW_THUMB_EDGE: u32 = 96;
 /// Row thumbnails kept on the GPU in an LRU cache.
-const MAX_ROW_THUMBS: usize = 256;
+const MAX_ROW_THUMBS: usize = 128;
+/// Drop the wgpu device, glyph atlas and font database after this long closed so idle VRAM is 0.
+const GFX_IDLE_UNLOAD: Duration = Duration::from_secs(90);
 /// Rows per mouse wheel notch.
 const WHEEL_ROWS: f32 = 3.0;
 /// The time constant of the scroll animation.
@@ -101,6 +104,12 @@ struct PreviewJob {
     want_text: bool,
 }
 
+enum PreviewCmd {
+    Load(PreviewJob),
+    /// Overlay closed: free decoded preview images and SQLite page cache immediately.
+    Clear,
+}
+
 struct Loaded {
     path: PathBuf,
     image: Option<image::RgbaImage>,
@@ -135,8 +144,8 @@ struct App {
     requests: Sender<UiRequest>,
     latest_search: Arc<AtomicU64>,
     sql_interrupt: Arc<InterruptHandle>,
-    /// Preview loads for the one worker thread.
-    previews: Sender<PreviewJob>,
+    /// Preview commands for the one worker thread.
+    previews: Sender<PreviewCmd>,
     /// Row thumbnail loads, and the paths already asked for.
     thumb_jobs: Sender<(PathBuf, Kind)>,
     thumbs_asked: HashSet<PathBuf>,
@@ -170,6 +179,7 @@ struct App {
     /// The clickable areas of the last frame.
     layout: draw::Layout,
     opened_at: Option<Instant>,
+    closed_at: Option<Instant>,
 }
 
 pub fn run(
@@ -213,6 +223,7 @@ pub fn run(
         rec: None,
         layout: draw::Layout::default(),
         opened_at: None,
+        closed_at: None,
     };
     event_loop.run_app(app)?;
     Ok(())
@@ -341,26 +352,36 @@ fn cache_put_image(
 
 /// One thread loads previews, metadata and SQLite text chunks off the UI thread, skipping
 /// to the newest request so rapid navigation never builds a decode backlog.
-fn preview_worker(db: PathBuf, wake: Wake) -> Sender<PreviewJob> {
-    let (tx, rx) = channel::<PreviewJob>();
+fn preview_worker(db: PathBuf, wake: Wake) -> Sender<PreviewCmd> {
+    let (tx, rx) = channel::<PreviewCmd>();
     std::thread::Builder::new()
         .name("preview".into())
         .spawn(move || {
-            let mut next = None;
+            let mut next: Option<PreviewCmd> = None;
             let mut store: Option<Store> = None;
             let mut img_cache: VecDeque<(PathBuf, image::RgbaImage)> =
                 VecDeque::with_capacity(PREVIEW_CACHE_CAP);
             loop {
-                let mut job = match next.take() {
-                    Some(j) => j,
+                let mut cmd = match next.take() {
+                    Some(c) => c,
                     None => match rx.recv() {
-                        Ok(j) => j,
+                        Ok(c) => c,
                         Err(_) => return,
                     },
                 };
                 while let Ok(newer) = rx.try_recv() {
-                    job = newer;
+                    cmd = newer;
                 }
+                let job = match cmd {
+                    PreviewCmd::Clear => {
+                        img_cache.clear();
+                        img_cache.shrink_to_fit();
+                        store = None;
+                        trim_heap();
+                        continue;
+                    }
+                    PreviewCmd::Load(j) => j,
+                };
                 let meta = meta_line(&job.path);
                 match job.kind {
                     Kind::Image => {
@@ -380,7 +401,7 @@ fn preview_worker(db: PathBuf, wake: Wake) -> Sender<PreviewJob> {
                                 text: None,
                                 meta: Some(meta.clone()),
                             }));
-                            // The selection moved on: the full decode of this photo is wasted work.
+                            // The selection moved on or overlay closed: skip full decode.
                             if let Ok(newer) = rx.try_recv() {
                                 next = Some(newer);
                                 continue;
@@ -524,6 +545,7 @@ impl App {
             return;
         }
         self.opened_at = Some(Instant::now());
+        self.closed_at = None;
         if self.fresh {
             self.reset_transient_state();
             self.fresh = false;
@@ -589,12 +611,19 @@ impl App {
         self.cursor = CursorIcon::Default;
         self.fresh = !keep_state;
         if !keep_state {
-            // Cancel any in-flight search and free VRAM/RAM held by preview, chip and hit list.
+            // Cancel any in-flight search and free VRAM/RAM held by preview, chip, caches and hit list.
             self.st.search_id += 1;
             self.latest_search
                 .store(self.st.search_id, Ordering::Release);
             self.sql_interrupt.interrupt();
             self.reset_transient_state();
+            if let Some(g) = &mut self.gfx {
+                g.clear_text_cache();
+            }
+            let _ = self.previews.send(PreviewCmd::Clear);
+            let _ = self.requests.send(UiRequest::Hidden);
+            self.closed_at = Some(Instant::now());
+            trim_heap();
         }
     }
 
@@ -812,13 +841,13 @@ impl App {
                     && !matches!(kind, Kind::Image | Kind::Video)
                 {
                     pv.chunk_id = chunk_id;
-                    let _ = self.previews.send(PreviewJob {
+                    let _ = self.previews.send(PreviewCmd::Load(PreviewJob {
                         path,
                         kind,
                         file_id,
                         chunk_id,
                         want_text: true,
-                    });
+                    }));
                 }
             }
             return;
@@ -859,13 +888,13 @@ impl App {
             chunk_id,
             text_height: None,
         });
-        let _ = self.previews.send(PreviewJob {
+        let _ = self.previews.send(PreviewCmd::Load(PreviewJob {
             path,
             kind,
             file_id,
             chunk_id,
             want_text,
-        });
+        }));
     }
 
     fn open_file(&mut self) {
@@ -1505,13 +1534,8 @@ impl App {
 
 impl ApplicationHandler for App {
     fn can_create_surfaces(&mut self, _el: &dyn ActiveEventLoop) {
-        // Build the GPU state before the first toggle so the first open is as fast as the rest.
-        if self.gfx.is_none() {
-            match Gfx::new() {
-                Ok(g) => self.gfx = Some(g),
-                Err(e) => tracing::error!("GPU: {e:#}"),
-            }
-        }
+        // Defer wgpu + FontSystem initialization until the first toggle so the idle daemon
+        // holds zero GPU memory and zero font cache RAM before the overlay is used.
     }
 
     fn proxy_wake_up(&mut self, el: &dyn ActiveEventLoop) {
@@ -1561,6 +1585,25 @@ impl ApplicationHandler for App {
             match next_expiry {
                 Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
                 None => el.set_control_flow(ControlFlow::Wait),
+            }
+        } else if self.gfx.is_some() {
+            if let Some(at) = self.closed_at {
+                if now.duration_since(at) >= GFX_IDLE_UNLOAD {
+                    // Drop GPU textures before the wgpu device and free font/atlas memory.
+                    self.st.thumbs.clear();
+                    self.st.thumbs.shrink_to_fit();
+                    self.thumbs_asked.clear();
+                    self.thumbs_asked.shrink_to_fit();
+                    self.gfx = None;
+                    self.closed_at = None;
+                    trim_heap();
+                    tracing::debug!("overlay GPU state unloaded");
+                    el.set_control_flow(ControlFlow::Wait);
+                } else {
+                    el.set_control_flow(ControlFlow::WaitUntil(at + GFX_IDLE_UNLOAD));
+                }
+            } else {
+                el.set_control_flow(ControlFlow::Wait);
             }
         } else {
             el.set_control_flow(ControlFlow::Wait);
