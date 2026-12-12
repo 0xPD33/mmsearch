@@ -52,7 +52,7 @@ These are real results from the files in [`tests/fixtures`](tests/fixtures). Non
 ## Requirements
 
 - **A Wayland compositor with layer-shell support,** for example niri, Hyprland, sway, river or KDE Plasma. GNOME Shell does not support layer-shell, so the overlay cannot open there. I test mmsearch on niri.
-- **A GPU with a Vulkan driver.** The model uses about 2.3 GB of VRAM while it is loaded. Without Vulkan, llama.cpp runs on the CPU, which is much slower.
+- **A GPU with a Vulkan driver.** The model uses about 320 MB of VRAM for text search and about 1.1 GB for image or audio search while loaded, and unloads when idle. Without Vulkan, llama.cpp runs on the CPU, which is much slower.
 - **About 900 MB of disk for the model,** plus space for the index. One home directory with 376,172 indexed files gave a 12.2 GB index.
 - **A network connection on the first start only.** The daemon downloads the model from Hugging Face once.
 
@@ -131,9 +131,9 @@ Each [release](https://github.com/0xPD33/mmsearch/releases) has a binary for x86
 Install the [runtime programs](#runtime-programs). Then download the binary and start the daemon with your session:
 
 ```sh
-curl -LO https://github.com/0xPD33/mmsearch/releases/download/v0.2.0/mmsearch-v0.2.0-x86_64-linux.tar.gz
-tar xzf mmsearch-v0.2.0-x86_64-linux.tar.gz
-cd mmsearch-v0.2.0-x86_64-linux
+curl -LO https://github.com/0xPD33/mmsearch/releases/download/v0.3.0/mmsearch-v0.3.0-x86_64-linux.tar.gz
+tar xzf mmsearch-v0.3.0-x86_64-linux.tar.gz
+cd mmsearch-v0.3.0-x86_64-linux
 install -Dm755 mmsearch ~/.local/bin/mmsearch
 install -Dm644 mmsearch.service ~/.config/systemd/user/mmsearch.service
 systemctl --user enable --now mmsearch
@@ -171,7 +171,7 @@ curl -sSf https://sh.rustup.rs | sh
 Install the [runtime programs](#runtime-programs). Then build and install mmsearch to `~/.cargo/bin`. The first build takes several minutes, because it compiles llama.cpp and its Vulkan shaders.
 
 ```sh
-cargo install --locked --git https://github.com/0xPD33/mmsearch --tag v0.2.0
+cargo install --locked --git https://github.com/0xPD33/mmsearch --tag v0.3.0
 ```
 
 These package lists were tested in clean Arch Linux and Ubuntu 24.04 containers: the build, an index of the test files, the queries, and the overlay in a headless sway session.
@@ -476,22 +476,27 @@ The daemon reads `.ignore` files when it starts, so restart it after you change 
 
 ## Benchmarks
 
-I measured v0.2.0 on an AMD Ryzen 9 9950X3D (16 cores) with an NVIDIA RTX 5060 Ti (16 GB). The index held one home directory: 376,172 files, 2,484,099 text chunks and 375,752 vectors. With the model loaded, the daemon used 2.3 GB of VRAM. Without file cache, it used 1.1 GB of memory, of which 0.6 GB was in swap.
+I measured v0.3.0 on an AMD Ryzen 9 9950X3D (16 cores) with an NVIDIA RTX 5060 Ti (16 GB).
+
+- **Idle at boot:** 26 MB RSS (3 MB anonymous RAM), 0 MB VRAM, 11 threads.
+- **Active text search:** 324 MB VRAM and 505 MB RSS (`mmproj` stays unloaded).
+- **Active image or audio search:** 1.06 GB VRAM (`mmproj` unloads after 20 s idle, dropping VRAM to 377 MB).
+- **After full idle unload (60 s after search, 10 s after background indexing):** 229 MB RSS (50 MB anonymous RAM) and 66 MB VRAM. The `index.vectors.bin` and `paths.bin` caches use read-only `mmap` and release their pages on overlay close.
 
 ### Search
 
-Each total is the median of 10 runs of `mmsearch query` through the daemon, with the queries in rotation. It includes the process start, the query embedding and all three matchers.
+I measured the three matchers on a home directory index with 281,936 files, 2,180,090 text chunks, and 294,407 vectors using `mmsearch query --db` with `RUST_LOG=mmsearch=debug`. Path, keyword, and vector matchers run in parallel.
 
-| Query | Total | Path | Keyword | Vector scan |
+| Query | Total (search) | Path | Keyword | Vector scan |
 |---|---|---|---|---|
-| `kitten` | 46 ms | 15 ms | 1 ms | 4 ms |
-| `sea turtle` | 73 ms | 25 ms | 1 ms | 4 ms |
-| `trip to portugal` | 102 ms | 23 ms | 36 ms | 4 ms |
-| `how much do I owe the plumber` | 104 ms | 11 ms | 58 ms | 4 ms |
-| `parse_config_line` | 113 ms | 8 ms | 73 ms | 5 ms |
-| `a cat in the garden` | 230 ms | 37 ms | 117 ms | 4 ms |
+| `kitten` | 17.5 ms | 17.1 ms | 1.3 ms | 1.6 ms |
+| `sea turtle` | 20.6 ms | 20.3 ms | 1.0 ms | 1.3 ms |
+| `trip to portugal` | 9.9 ms | 9.5 ms | 1.1 ms | 1.5 ms |
+| `how much do I owe the plumber` | 3.1 ms | 2.7 ms | 1.5 ms | 1.8 ms |
+| `parse_config_line` | 9.3 ms | 2.4 ms | 8.6 ms | 1.0 ms |
+| `a cat in the garden` | 17.4 ms | 17.0 ms | 1.6 ms | 1.9 ms |
 
-The stage columns are the median of 3 runs of `mmsearch query --db` with `RUST_LOG=mmsearch=debug`. That command matches only the 376,172 indexed paths, and the daemon matches more. It takes about 1.9 s in total, because it loads the vectors and the model first.
+Pure image and audio vector searches over the 294,407 vectors took 1.0 ms. Through a warm daemon over IPC, text queries took 8 to 9 ms uncached and 3 ms cached.
 
 ### Indexing
 
@@ -499,10 +504,10 @@ The stage columns are the median of 3 runs of `mmsearch query --db` with `RUST_L
 
 | Kind | Input | Rate |
 |---|---|---|
-| Images | JPEG photos, 960 px wide | 8.8 files per second |
+| Images | JPEG photos, 960 px wide | 10.0 files per second |
 | Video | A 6-second clip, 640×480 | 1.0 files per second |
-| Audio | An 11-second clip | 16.6 files per second |
-| Text | Markdown, in chunks of about 500 tokens | 60 chunks per second |
+| Audio | An 11-second clip | 17.6 files per second |
+| Text | Markdown, in chunks of about 500 tokens | 145 chunks per second |
 
 ## Files and privacy
 
@@ -511,15 +516,17 @@ mmsearch makes one network connection: the first model download from Hugging Fac
 | Path | Contents |
 |---|---|
 | `~/.local/share/mmsearch/index.db` | The index: paths, extracted text and vectors. Mode 0600. |
+| `~/.local/share/mmsearch/index.vectors.bin` | Quantized `mmap` vector cache rebuilt from `index.db`. Mode 0600. |
+| `~/.local/share/mmsearch/paths.bin` | Compact `mmap` path cache for fuzzy path search. Mode 0600. |
 | `~/.local/share/mmsearch/models/` | The model files. |
 | `~/.cache/thumbnails/` | Thumbnails of images and videos, shared with your file manager. |
 | `$XDG_RUNTIME_DIR/mmsearch.sock` | The control socket. Only your user can open it. |
 
-The index holds text from your documents, so treat it like the documents themselves. To delete the index, stop the daemon and remove the database files:
+The index holds text from your documents, so treat it like the documents themselves. To delete the index, stop the daemon and remove the database and cache files:
 
 ```sh
 systemctl --user stop mmsearch
-rm ~/.local/share/mmsearch/index.db*
+rm -f ~/.local/share/mmsearch/index.db* ~/.local/share/mmsearch/index.vectors.bin ~/.local/share/mmsearch/paths.bin
 systemctl --user start mmsearch
 ```
 
@@ -554,8 +561,6 @@ tests/e2e.sh
 ```
 
 `tests/e2e.sh` indexes the fixtures, runs fixed text, image and audio queries, and checks that each expected file is in the top 3. It writes `tests/report/e2e-report.html` with the results and their thumbnails.
-
-[`DESIGN.md`](DESIGN.md) describes the architecture, the index format and the reasons for each decision.
 
 ## Credits
 
